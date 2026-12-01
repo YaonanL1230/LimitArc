@@ -1,0 +1,119 @@
+"""Read the catalog CC Switch rendered for a matching Codex API connection."""
+from contextlib import closing
+import json
+from pathlib import Path
+import re
+import sqlite3
+
+from api_connections import _normalize_url
+
+
+SETTING = re.compile(
+    r"""^\s*(model|model_provider|model_reasoning_effort|base_url)\s*=\s*(?:"([^"\\]+)"|'([^']+)')\s*(?:#.*)?$"""
+)
+PROVIDER = re.compile(r'^\s*\[model_providers\.([\w-]+)\]\s*(?:#.*)?$')
+
+
+def _route(config):
+    if not isinstance(config, str) or any(delimiter in config for delimiter in ('"""', "'''")):
+        return None
+    # CC Switch writes these settings as single-line strings in the root and provider table.
+    fields = {}
+    providers = {}
+    table = fields
+    for line in config.splitlines():
+        if line.lstrip().startswith('['):
+            provider = PROVIDER.fullmatch(line)
+            table = providers.setdefault(provider[1], {}) if provider else None
+        elif table is not None:
+            match = SETTING.fullmatch(line)
+            if match:
+                if match[1] in table:
+                    return None
+                table[match[1]] = match[2] or match[3]
+    url = providers.get(fields.get('model_provider'), {}).get('base_url')
+    if not url or not fields.get('model'):
+        return None
+    return fields, _normalize_url(url)[0]
+
+
+def _saved_profile(db_path, url):
+    candidates = []
+    with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=0.2)) as db:
+        rows = db.execute("""
+            SELECT json_extract(settings_config, '$.config'),
+                   json_extract(settings_config, '$.modelCatalog.models')
+            FROM providers
+            WHERE app_type = 'codex' AND json_valid(settings_config)
+        """)
+        for config, models in rows:
+            try:
+                route = _route(config)
+                if route and route[1] == url:
+                    candidates.append((route[0], json.loads(models) if isinstance(models, str) else None))
+            except ValueError:
+                continue
+    if len(candidates) == 1 or (candidates and all(item == candidates[0] for item in candidates[1:])):
+        return candidates[0]
+    return None
+
+
+def _matches(source, rendered, model):
+    if not isinstance(source, list) or not isinstance(rendered, list):
+        return False
+    if not all(isinstance(item, dict) for item in source + rendered):
+        return False
+    ids = [item.get('model') for item in source]
+    if not all(isinstance(slug, str) and slug for slug in ids) or len(set(ids)) != len(ids):
+        return False
+    if model not in ids or ids != [item.get('slug') for item in rendered]:
+        return False
+    return all(
+        isinstance(entry.get('display_name'), str)
+        and isinstance(entry.get('supported_reasoning_levels'), list)
+        and type(entry.get('context_window')) is int
+        and entry['context_window'] > 0
+        and ('contextWindow' not in saved or saved['contextWindow'] == entry['context_window'])
+        for saved, entry in zip(source, rendered)
+    )
+
+
+def saved_model(url, *, home=None):
+    """Read the model for this exact endpoint without using the active Codex catalog."""
+    home = (home or Path.home()).absolute()
+    try:
+        profile = _saved_profile(home / '.cc-switch/cc-switch.db', _normalize_url(url)[0])
+        if not profile:
+            return None
+        fields, models = profile
+        model = fields['model']
+        entry = next((row for row in models if isinstance(row, dict) and row.get('model') == model), {}) \
+            if isinstance(models, list) else {}
+        levels = entry.get('reasoningLevels', [])
+        return model, levels if isinstance(levels, list) else []
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+
+
+def find(url, *, home=None, codex_home=None):
+    """Return the matching default model and native catalog, if both are available."""
+    home = (home or Path.home()).absolute()
+    codex_home = codex_home or home / '.codex'
+    try:
+        profile = _saved_profile(home / '.cc-switch/cc-switch.db', _normalize_url(url)[0])
+        if profile:
+            fields, source = profile
+            path = codex_home / 'cc-switch-model-catalog.json'
+            catalog = json.loads(path.read_text(encoding='utf-8'))
+            model = fields['model']
+            if isinstance(catalog, dict) and _matches(source, catalog.get('models'), model):
+                result = {'model': model, 'catalog': catalog}
+                effort = fields.get('model_reasoning_effort')
+                levels = next(entry['supported_reasoning_levels'] for entry in catalog['models']
+                              if entry['slug'] == model)
+                if effort and any(isinstance(level, dict) and level.get('effort') == effort for level in levels):
+                    result['model_reasoning_effort'] = effort
+                return result
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    return None

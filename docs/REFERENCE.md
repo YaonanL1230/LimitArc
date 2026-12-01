@@ -1,0 +1,270 @@
+# LimitArc Technical & Operational Reference
+
+This document holds the detailed operational, protocol, scheduling, storage, and migration reference for **LimitArc**. For quick installation and overview, see [README.md](../README.md) ([简体中文](../README_ZH.md)).
+
+> [!NOTE]
+> Menu bar labels and native dialog strings inside the app are currently in Simplified Chinese. Both Chinese UI labels and their English meanings are noted where helpful.
+
+## Table of Contents
+
+- [1. Schedule & Power Wake](#1-schedule--power-wake)
+- [2. Scheduled Antigravity Wake](#2-scheduled-antigravity-wake)
+- [3. Codex Accounts & Custom API Routing](#3-codex-accounts--custom-api-routing)
+- [4. Custom API Connection Monitoring](#4-custom-api-connection-monitoring)
+- [5. Quota Display, Banked Resets & Pace Forecasting](#5-quota-display-banked-resets--pace-forecasting)
+- [6. Google Antigravity Read-Only Quota Monitoring](#6-google-antigravity-read-only-quota-monitoring)
+- [7. Desktop Orb, Cards & Code Signing](#7-desktop-orb-cards--code-signing)
+- [8. Execution, Concurrency & Sleep Protection](#8-execution-concurrency--sleep-protection)
+- [9. Storage, Retention & Test Suites](#9-storage-retention--test-suites)
+- [10. Legacy Migration & Compatibility](#10-legacy-migration--compatibility)
+
+---
+
+## 1. Schedule & Power Wake
+
+LimitArc starts without saved accounts or scheduled wake periods. It uses the system's IANA time zone by default. `config/defaults.json` supplies shared defaults, `config/local.example.json` shows the empty template, and the ignored `config/local.json` stores local overrides:
+
+```json
+{
+  "target_timezone": "system",
+  "target_times": ["09:00", "14:00"]
+}
+```
+
+### Scheduler behavior
+
+- When installed via `./src/install.sh`, the `launchd` agent checks every 60 seconds.
+- Due slots use the configured calendar date and an offset-bearing timestamp. After a delayed Mac wake, Codex can catch up both periods on that calendar date.
+- Use **定时与自动唤醒… → 编辑唤醒时间…** (Schedule & Auto-Wake → Edit Wake Times) to configure up to two daily times. The native time picker uses `target_timezone`, writes `target_times` to `config/local.json`, and synchronizes macOS power wake to **1 minute earlier**.
+- Choosing a time that has already passed today can trigger today's new slot on the next 60-second check.
+- Each quota tile displays today's completed-period count below its quota bars (e.g., `今日完成 0/2`). A checkmark appears once all enabled accounts succeed for that period. Disabled periods are labeled `已跳过` (Skipped) and excluded from the denominator.
+- Both daily periods can be unchecked in the wake settings subview; hover over the wake summary or schedule editor row to see the next period and its local wake time.
+
+### macOS `pmset` synchronization
+
+- macOS provides one system-wide repeating wake slot. LimitArc advances that slot to the next enabled period during its existing checks (including at the start of each run).
+- Automatic advancement checks `pmset -g sched` against the next local wake time and runs `sudo -n pmset repeat` when noninteractive sudo is permitted.
+- If `sudo` requires a password, the runner continues and the CLI/menu surface a synchronization prompt. Authorize manually in Terminal with:
+
+```sh
+python3 src/wake.py power-install
+```
+
+- Project-owned repeating plans are updated in place; unrelated repeating plans are reported as a conflict. When all Codex accounts and Antigravity wake targets are disabled, the project-owned repeating wake is paused automatically while Apple/other one-time events are preserved.
+- Ownership and before/after evidence are stored in `.local/power/`. `pmset` uses minute precision. No root helper or passwordless `sudo` rule is installed.
+- A Mac asleep across a Daylight Saving Time (DST) transition may not run the sync check until it wakes, and can initially wake at the previous repeating wall-clock time.
+
+---
+
+## 2. Scheduled Antigravity Wake
+
+The daily launch agent can optionally run the currently signed-in local Antigravity CLI session on the shared schedule (Codex account switches, results, and retries remain isolated to Codex). Configure it in **定时与自动唤醒…** or in `config/local.json` after installing the app bundle:
+
+```json
+{
+  "agy_wake": {
+    "enabled": false,
+    "targets": [
+      {
+        "account_id": "current",
+        "pool": "gemini",
+        "model": "gemini-3.8-flash-medium"
+      }
+    ]
+  }
+}
+```
+
+Use `"account_id": "current"` and at most one model per pool (`gemini` and `claude_gpt`), choosing a model slug accessible to the active account.
+
+### Preview, pilot runs & verification
+
+| Command | Purpose |
+| :--- | :--- |
+| `python3 src/wake.py agy-preview` | Checks CLI availability, model availability, and quota before enabling; sends no model prompt. |
+| `python3 src/wake.py agy-status` | Prints `next_scheduled_slot` and post-slot `status` + `verification` results. |
+
+- **One-slot pilot**: Set `agy_wake.only_slot` to the offset-bearing minute printed as `next_scheduled_slot` by `agy-status`, set `enabled` to `true`, and omit `only_slot` once ready for recurring runs.
+- **Late wake & jitter**: When the Mac wakes late, Antigravity considers only the latest due slot on the schedule date. Scheduled runs apply bounded random jitter (`5–25s` initially, `4–12s` between pools) capped against the batch deadline.
+- **Execution guardrails**: Requires Antigravity CLI **1.5.18 or later**, runs the unmodified `agy` CLI in a temporary empty workspace under your normal user environment, checks both quota limits, skips an already active window, disables AI-credit fallback and tool use, and allows at most one attempt per pool per slot.
+- **Ledger & verification**: A timeout or lost response records an unknown result. `status` tracks request completion, while `verification` checks whether fresh Google quota readings confirm a new 5-hour window (requiring quota usage and a stable reset timestamp anchored to the request, rather than a drifting idle estimate). Private history lives in `.local/state/agy-runs.sqlite3` with normalized evidence in `work/agy-runs/`.
+
+---
+
+## 3. Codex Accounts & Custom API Routing
+
+### ChatGPT subscriptions (up to 8 isolated profiles)
+
+- LimitArc is designed for switching between a single user's own legitimate personal and work ChatGPT accounts (up to 8 isolated profiles under `.local/accounts/`), not for multi-user sharing or automated bulk rotation.
+- Browser sign-in creates an independent `.local/accounts/` directory and enables that account by default. Authorization is bounded to 10 minutes; completed logins are retained even if activation fails so they can be re-enabled from the panel. Duplicate authorization updates/enables the existing profile.
+- Selecting a ChatGPT subscription switches the running shared Codex server through its local control socket, verifies the server's account before updating the badge and menu bar percentages, refreshes quota in the background, and saves `~/.codex/auth.json` atomically with mode `0600` for future CLI starts.
+- Live switching uses the experimental `chatgptAuthTokens` login flow ([OpenAI app-server authentication](https://learn.chatgpt.com/docs/app-server#3c-log-in-with-externally-managed-chatgpt-tokens-chatgptauthtokens)). Keep LimitArc running so its helper maintains the local socket for token-renewal RPCs (tokens are kept out of helper output).
+- Before overwriting `~/.codex/auth.json`, the previous default login is backed up to `.local/backups/default-auth-before-switch.json` (replaced on the next switch). Invalid credentials are rejected before writing.
+- Shared-server CLI sessions (including connected Codex terminals or clients) receive the account change; run `/status` to see the updated account. Standalone `--no-daemon` sessions, custom `CODEX_HOME` sessions, and clients bound to a different server require their own switch or restart.
+
+### Custom OpenAI Responses-compatible API routes
+
+- API setup accepts an OpenAI Responses-compatible base URL, an API key, and an optional short display name (≤ 40 characters, saved in `.local/state/account-display-names.json`).
+- **Transport & key validation**: Remote URLs must use `https://`; `http://` is permitted only for loopback addresses (`localhost`, `127.0.0.1`, `::1`). Keys must be `1–4096` visible ASCII characters with no whitespace.
+- **Private key storage**: Keys are stored in `.local/state/api-keys/` (`0600` files inside `0700` directory); Codex `config.toml` references the key file path rather than embedding raw keys.
+- **Re-applying & restoring config**: Before restoring a ChatGPT profile, LimitArc backs up the previous `config.toml` to `.local/backups/config-before-chatgpt-switch.toml`.
+- **Optional CC Switch compatibility**: If your Codex configuration uses the shared `custom` provider convention (such as with [CC Switch](https://github.com/farion1231/cc-switch)), LimitArc preserves `custom` as the provider ID across switches and picks up locally generated model catalogs for exact URL matches. Use **重新应用配置** (Reapply Configuration) in **账号管理** (`⌘,`) to adopt the shared ID or reload an updated local catalog.
+- **Active sessions**: LimitArc prompts for confirmation if an active task is detected on the shared Codex server. Running Codex processes or external client tabs may retain the previous endpoint/model catalog until reopened, or you can use *"Fork from this response"* below the last completed reply if the provider ID differs.
+
+### Account wake toggles & retries
+
+- Toggling an account's **自动唤醒** switch in **定时与自动唤醒…** atomically updates its `enabled` flag in `config/local.json`. Disabled accounts are skipped by scheduled and manual runs while remaining selectable for interactive switching.
+- Menu-triggered manual runs and retries first check fresh server quotas (both 5-hour and weekly > 0) and require explicit user confirmation; opening the preview never sends a model prompt.
+- Post-run quota verification checks for a fresh reading within 90 seconds. If post-run verification fails, details report `重置未验证` (Reset Unverified); unchanged future 5-hour reset timestamps with matching fingerprints report `已执行 · 未重置`.
+- Failed scheduled account runs offer **重试唤醒** (Retry Wake) bound by a context token (invalidated if the date, account enablement, or source run changes). Original failures remain in SQLite, linked retries live in `wake_retries`, and independent manual runs (`./src/wake.sh --manual`) never count toward today's scheduled completion denominator.
+
+---
+
+## 4. Custom API Connection Monitoring
+
+In **账号管理 → Codex 自定义 API → 监控连接** (Account Manager → Codex Custom API → Monitor Connection), choose a saved API route or **不监控** (Do Not Monitor). Selection tracks the route ID across renames and persists across restarts.
+
+### Active health checks (opt-in)
+
+- **自动健康检测** (Auto Health Check) is **off by default**. When enabled, it runs a standalone generation check on startup and every **5 minutes** while LimitArc is running and the Mac is awake.
+- It sends a small `POST /responses` request (20-second deadline, 64-token output limit, 60-second manual cooldown) using the saved URL/key, matching model catalog default (when present), and environment or macOS HTTP(S) proxy settings. Because each generation probe can consume API credits, **⌘R** quota refreshes never trigger a generation check.
+- **Outage confirmation & recovery**:
+  - HTTP `401` (auth), `403` (access denied), and `407` (proxy auth) are distinguished in details.
+  - A transport failure or timeout schedules one confirmation probe **8 seconds** later. Two consecutive transport failures confirm an outage dated to the first failure; HTTP errors, rejected credentials, rate limits, and transient single failures do not start outages.
+  - System wake triggers a 25-second silent grace period. Sleep, restarts, route switches, and sampling gaps break continuity without fabricating durations.
+- **Statistics dashboard (`断连统计与仪表盘`)**:
+  - Backed by `.local/state/emerald-health.sqlite3` (disabling checks or removing a route preserves history).
+  - Provides **按小时** (24 hourly stacked bars), **按星期** (7 daily totals; click a day to drill down), and a long-term weekday × hour heatmap with configurable range (`4 weeks`, `12 weeks`, `all`), metric (`disconnections per 100 monitored hours`, `raw count`, `availability rate`), and reporting zone (`UTC+8` default or local time zone).
+
+### Passive monitoring for other API routes
+
+- Non-selected saved API routes remain strictly **passive** (zero network probes).
+- Every 2 seconds, LimitArc inspects metadata on Codex's local SQLite log (`~/.codex/logs_2.sqlite`), turn history, and WAL files, parsing only newly committed log IDs matching `<base_url>/responses`:
+  - **Green**: Fresh linked completion (valid for 10 minutes).
+  - **Yellow**: Active observed stream or retry on an in-flight turn.
+  - **Red**: Recorded request failure (cleared by a subsequent linked completion).
+  - **Gray**: Expired evidence (> 10 minutes) or unverified Codex log format.
+
+---
+
+## 5. Quota Display, Banked Resets & Pace Forecasting
+
+### Codex quota & reset cards
+
+- Codex polls `account/rateLimits/read` every **30 seconds** (or `~/.codex/auth.json` if the shared server is absent), reading the `codex` bucket's 300-minute (5-hour) and 10080-minute (weekly) windows without sending model turns ([Codex App Server protocol](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt)).
+- **Quota color scale**:
+  - `40–100%`: Blue (5-hour) / Teal (weekly)
+  - `20–39%`: Amber
+  - `6–19%`: Orange
+  - `0–5%`: Red (`0%` or unavailable leaves track empty; unavailable renders `–`)
+- Failed refreshes retain cached readings labeled `缓存` (Cached) with hover timestamps/errors. Passed reset timestamps display `已重置 · 估算` at 100% until replaced by fresh server data.
+- **Burn-rate / pace forecasts**: Hover any quota bar to inspect observed burn-rate and pace projections once enough real samples exist.
+- **Smart switch suggestion**: When the active subscription's 5-hour quota drops to `≤ 5%` and another healthy saved account has `≥ 20%` remaining, a dismissible one-click switch suggestion appears below the account list.
+- **Banked rate-limit reset credits**: The ticket badge displays days until the earliest known expiry (`> 14d` green, `8–14d` orange, `≤ 7d` red, or `0 张可用`). Cached under `.local/banked-resets/` per account identity. **官方查看** opens Codex Usage settings in the browser; **使用** / **核对** invoke the documented earned reset RPC with persistent idempotency keys ([How resets work in Codex](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex), [Earned rate-limit reset RPC](https://learn.chatgpt.com/docs/app-server#8-earned-rate-limit-resets-chatgpt)).
+- **Provider status badges**: Read-only background polling of OpenAI and Google Cloud status summaries displays clickable incident badges next to service titles when outages occur.
+
+### Notifications & keyboard shortcuts
+
+Configure macOS notifications under **更多设置… → 通知提醒** (low quota ≤ 20% / ≤ 5%, confirmed reset recovery, wake failures, and confirmed API monitor outages).
+
+| Shortcut / Action | Behavior |
+| :--- | :--- |
+| `⌘1` / `⌘2` / `⌘3` | Switch popover tab (**概览** Overview / **Codex** / **Antigravity**) |
+| `⌘R` | Force refresh active tab (Overview refreshes both quota services) |
+| `⌘,` | Open **账号管理** (`LimitArc · 账号管理`) window |
+| `⌘Q` | Quit LimitArc (or right-click menu bar icon) |
+| `Esc` | Return from subview, or press again to dismiss popover |
+
+---
+
+## 6. Google Antigravity Read-Only Quota Monitoring
+
+LimitArc monitors only the single Google Antigravity account currently signed into the official local `agy` CLI:
+
+- **Non-invasive boundary**: Never reads/copies/mirrors Keychain OAuth tokens, never modifies Antigravity Desktop databases or configuration files, and never overrides `agy` environment variables or sandbox policies. Authentication is strictly handled by `agy` or Antigravity Desktop (with shortcuts in **账号管理** to launch Antigravity Desktop or open `agy -c` in Terminal).
+- **Read path**: Exclusively runs `agy -p /usage --output-format json` without direct `daily-cloudcode-pa.googleapis.com/v1internal:*` calls. Does not require an open Antigravity Desktop window or interactive CLI session.
+- **Dual-pool layout**: Groups 5-hour and weekly readings into **Gemini** and **Claude / GPT** sections; hover the left icon on each pool for the model list.
+- **Cadence & caching**: Polls at startup and every **15 minutes** (can be switched to **Antigravity 仅手动刷新（关闭后台轮询）** for manual-only refreshes). Manual **⌘R** has a 30-second cooldown. Snapshots live in `.local/antigravity-quota/` under key `current` (reused for 20s, 25s read deadline, 30s failure backoff).
+- **Rate-limit & restriction safeguards**:
+  - HTTP `429` or recognized CLI rate-limit errors trigger a persistent **30-minute cooldown** shared between the app and wake helper.
+  - HTTP `403` with `TOS_VIOLATION`, `PERMISSION_DENIED`, or disabled-account messages sets a persistent local restriction lock (key + timestamp only, no credentials/raw responses) and halts all automatic polling and scheduled wake until the user resolves the issue and triggers **手动恢复检查** (Manual Recovery Check).
+
+---
+
+## 7. Desktop Orb, Cards & Code Signing
+
+- **Controls**: Open via **更多 → 桌面卡片**, or right-click the orb/card. New installs default to click-to-expand (**点击展开**); hover mode (**悬停展开**) previews after 0.25s. Supports sizing, opacity, position lock, desktop-level (**贴合桌面**) vs always-on-top (**常驻置顶**).
+- **Dual-lens orb & card**: Shows Codex on the left and Antigravity on the right when both services have active data; falls back to a round orb when only one service is active or locked. On the Medium card, Antigravity displays Gemini and Claude dual-pool concentric gauges (`外 5h · 内 周`). Right-click → **Antigravity 显示池** chooses `Gemini`, `Claude`, or **自动取最低** (lower remaining quota; Gemini on ties) for the orb, Small card, and menu bar icon dot.
+
+### Code signing across rebuilds
+
+Use a consistent local signing identity so macOS preserves app identity and optional WidgetKit (`LimitArcWidget.appex`) App Group entitlements across updates ([Apple TN3127](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)):
+
+1. Use an `Apple Development` certificate or create a self-signed Code Signing certificate in Keychain Access (**Certificate Assistant → Create a Certificate → Self Signed Root → Code Signing**; [Apple guide](https://support.apple.com/guide/keychain-access/create-self-signed-certificates-kyca8916/11.0/mac/27)).
+2. Run `security find-identity -v -p codesigning` and place the SHA-1 fingerprint on one line in the ignored `config/menu-signing.local` (or pass `LIMITARC_SIGNING_IDENTITY` for a single build).
+3. Run `./src/menu.sh --install`. Inspect requirements with `codesign -d -r- "/Applications/LimitArc.app"`.
+
+---
+
+## 8. Execution, Concurrency & Sleep Protection
+
+- A singleton file lock prevents concurrent wake runners.
+- The runner holds `caffeinate -i -s -w <runner PID>` across the account loop (note: `-s` applies on AC power only; `caffeinate` cannot guarantee closed-lid battery wake or bypass FileVault pre-boot login).
+- When `launchd` wakes within 90 seconds before an upcoming slot (e.g., 1-minute-early power wake), it acquires `caffeinate -i -s` immediately and bridges DarkWake until the target minute arrives.
+- **Timing & retry budgets**:
+  - Up to `90s` for HTTPS network readiness check (`network_wait_seconds`), `120s` per model request (`timeout_seconds`), `360s` total batch budget (`total_timeout_seconds`).
+  - Scheduled Codex runs apply `5–30s` initial jitter and `4–15s` inter-account jitter (manual/retry runs execute immediately).
+  - Only explicit structured transient errors receive one retry. Interrupted `running` entries are marked `unknown` on the next locked run; failed/unknown scheduled slots are never silently retried on subsequent minutes.
+
+---
+
+## 9. Storage, Retention & Test Suites
+
+### Directory layout & retention
+
+| Path | Tracked | Purpose & Retention |
+| :--- | :--- | :--- |
+| `src/` | Yes | SwiftUI/AppKit app (`MenuBar.swift`, `Popover/`, `Widget/`), Python backend (`menu_backend.py`, `wake.py`, `agy_wake.py`, `quota.py`, `usage_stats.py`, etc.), and install scripts. |
+| `config/` | Partial | Tracked `defaults.json`, `identifiers.json`, `local.example.json`, `daily.plist.template`; ignored `local.json` and `menu-signing.local`. |
+| `assets/` | Yes | `LimitArc.png` (packaged as `LimitArc.icns`), `LimitArcStatusTemplate.svg`, and third-party brand SVGs under `assets/brands/`. |
+| `tests/` | Yes | Python unit tests and Swift module/UI verification scripts. |
+| `.local/` | **Ignored** | Private credentials (`.local/accounts/`), API keys (`.local/state/api-keys/`), SQLite ledgers, quota snapshots, power evidence (`.local/power/`), and backups (`.local/backups/`, retains 50 most recent). |
+| `work/` | **Ignored** | Intermediate build artifacts, `wake.log` / `launcher.log` (rotate at 5 MB `.1`), `work/runs/` & `work/agy-runs/` (retain 200 most recent), and `work/calendar-test-*/`. |
+| `exports/` | **Ignored** | Built `exports/LimitArc.app` (installed copy lives at `/Applications/LimitArc.app`). |
+
+> [!WARNING]
+> `.local/` contains your private credentials, API keys, and run history. Back it up securely when migrating machines.
+
+### Verification commands
+
+```sh
+# Full regression suite (Python unit tests + Swift checks + --build-only)
+bash tests/run_all.sh
+
+# Individual suites
+python3 -B -m unittest discover -s tests -v
+bash tests/check_modules.sh
+bash tests/check_antigravity_quota.sh
+bash tests/check_api_health.sh
+bash tests/check_menu_ui.sh
+
+# Manual & scheduler diagnostics
+./src/wake.sh --manual
+python3 src/menu_backend.py quota-refresh --force
+python3 src/test_schedule.py           # Timing-only launchd interval test (no Codex request)
+python3 src/test_schedule.py --request # Interval test that sends requests to enabled accounts
+```
+
+---
+
+## 10. Legacy Migration & Compatibility
+
+These compatibility paths exist only for upgrading earlier personal/pre-release installations:
+
+- **Bundle ID migration**: App and launch-agent identifiers come from `config/identifiers.json` (`com.limitarc.app` / `com.limitarc`). To migrate from an older bundle ID, run:
+  ```sh
+  ./src/menu.sh --install --migrate-legacy-id YOUR_OLD_ID
+  ```
+  This copies desktop-card preferences, preserves explicit API-monitor selections, and replaces older daily/login `launchd` agents.
+- **Legacy time-zone compatibility**: Older `schedule` settings without `target_time` / `target_times` are interpreted as legacy `UTC−06:00` times; matching `UTC−06:00` ledger entries are carried forward to avoid replay during migration, and log timestamps retain their existing offset format for continuity.
+- **Legacy API route auto-selection**: On upgrade when no monitor preference is saved, LimitArc auto-selects a single legacy route named `Emerald` or `Emerald API` if present; choosing **不监控** persists across restarts.

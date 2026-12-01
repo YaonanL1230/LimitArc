@@ -1,0 +1,9 @@
+{
+  "accounts": [],
+  "target_timezone": "system",
+  "target_times": [],
+  "agy_wake": {
+    "enabled": false,
+    "targets": []
+  }
+}

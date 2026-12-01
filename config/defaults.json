@@ -1,0 +1,13 @@
+{
+  "timeout_seconds": 120,
+  "network_wait_seconds": 90,
+  "total_timeout_seconds": 360,
+  "network_url": "https://chatgpt.com/",
+  "agy_wake": {
+    "enabled": false,
+    "targets": []
+  },
+  "accounts": [],
+  "target_timezone": "system",
+  "target_times": []
+}
