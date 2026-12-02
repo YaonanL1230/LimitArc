@@ -50,7 +50,7 @@ enum QuotaColorScale {
         let (start, end) = endpoints(for: window)
         if sweep > 350 {
             // Blend around 12 o'clock when the orb's round caps nearly meet or overlap.
-            return AngularGradient(stops: [.init(color: start, location: 0), .init(color: end, location: 350 / 360),
+            return AngularGradient(stops: [.init(color: start, location: 0), .init(color: end, location: CGFloat(350) / CGFloat(360)),
                                            .init(color: start, location: 1)],
                                    center: .center, startAngle: .zero, endAngle: .degrees(360))
         }
