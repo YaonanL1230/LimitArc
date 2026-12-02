@@ -186,6 +186,7 @@ bash tests/run_all.sh
 
 ## Documentation
 
+- [Contributing and releases](CONTRIBUTING.md)
 - [Technical & Operational Reference](docs/REFERENCE.md) — detailed scheduling, Antigravity wake, API routing/monitoring, WidgetKit signing, sleep protection, and migration guide.
 - [Brand Icon Sources & Attribution](assets/brands/README.md) — source list for bundled provider SVGs.
 

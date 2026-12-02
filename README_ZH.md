@@ -186,6 +186,7 @@ bash tests/run_all.sh
 
 ## 详细文档
 
+- [贡献与发版指南（英文）](CONTRIBUTING.md)
 - [技术与运维详细参考（英文）](docs/REFERENCE.md) — 包含唤醒调度、`agy` 试点与校验语义、API 路由与主动/被动监测、WidgetKit 签名、防休眠与旧版本迁移说明。
 - [图标来源与归属说明](assets/brands/README.md) — 内置品牌 SVG 的来源列表。
 
