@@ -557,7 +557,7 @@ do {
 
 let codexSettingsMenu = menu.buildSettingsMenu()
 menu.installDesktopCardMenuObserver()
-assert(codexSettingsMenu.items.map(\.title) == ["账号管理…", "面板外观", "桌面卡片", "Antigravity 仅手动刷新（关闭后台轮询）", "通知提醒", "登录时启动", "", "唤醒与诊断", "", "关于 LimitArc", "退出 LimitArc"])
+assert(codexSettingsMenu.items.map(\.title) == ["账号管理…", "面板外观", "桌面卡片", "Antigravity 后台轮询（每 15 分钟）", "通知提醒", "登录时启动", "", "唤醒与诊断", "", "关于 LimitArc", "退出 LimitArc"])
 assert(codexSettingsMenu.item(withTitle: "通知提醒")?.submenu?.item(withTitle: "启用系统通知")?.state == .on)
 assert(codexSettingsMenu.item(withTitle: "账号管理…")?.action == #selector(MenuApp.openAccountManager))
 assert(codexSettingsMenu.item(withTitle: "唤醒与诊断")?.submenu != nil)

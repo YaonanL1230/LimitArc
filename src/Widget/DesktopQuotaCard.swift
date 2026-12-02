@@ -175,8 +175,12 @@ struct DesktopQuotaCard: View {
     }
 
     private var antigravityColumn: some View {
-        column {
-            action({ open(.antigravity) }) { serviceTitle("Antigravity", brand: .antigravity) }
+        let activeName = snapshot.activeAntigravity?.name ?? snapshot.antigravityAccounts.first?.name
+        let columnTitle = snapshot.hasMultipleAntigravityProfiles == true
+            ? (activeName.map { "Antigravity · \($0)" } ?? "Antigravity")
+            : "Antigravity"
+        return column {
+            action({ open(.antigravity) }) { serviceTitle(columnTitle, brand: .antigravity) }
         } gauges: {
             ForEach(page.antigravityPools) { pool in
                 action({ open(.antigravity) }, identifier: "desktop-card-antigravity-\(pool.id)") {

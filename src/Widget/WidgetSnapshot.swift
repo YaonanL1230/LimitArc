@@ -35,6 +35,7 @@ struct LimitArcWidgetSnapshot: Codable, Equatable {
     var isAPIRouteActive: Bool
     var monitoredRoute: WidgetMonitoredRoute? = nil
     var antigravityAccounts: [AntigravityWidgetAccount]
+    var hasMultipleAntigravityProfiles: Bool? = nil
     var wakeSummaryText: String
 
     func hasSameContent(as other: Self) -> Bool {

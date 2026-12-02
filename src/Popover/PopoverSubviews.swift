@@ -55,12 +55,17 @@ struct PopoverSubviews: View {
                 periods(for: .antigravity)
                 let currentID = AntigravityQuotaSnapshot.currentAccountID
                 let isOn = AntigravityPool.allCases.contains { data.wakeModel($0) != nil }
-                wakeToggle("当前 CLI", isOn: isOn, busy: data.updatingAntigravityWake == currentID,
-                           help: data.antigravityWakeFeedback ?? "开启或关闭当前 Antigravity CLI 会话的每日定时自动唤醒",
+                let activeTitle = data.activeAntigravityProfile?.effectiveTitle
+                let toggleLabel = activeTitle.map { "当前登录账号（\($0)）" } ?? "当前 CLI"
+                wakeToggle(toggleLabel, isOn: isOn, busy: data.updatingAntigravityWake == currentID,
+                           help: data.antigravityWakeFeedback ?? "开启或关闭当前已登录 Antigravity 账号的每日定时自动唤醒",
                            identifier: "agy-wake-current") { enabled in
                     model.onAction(.toggleAntigravityWake(enabled))
                 }
                 .disabled(!canChangeAntigravityWake)
+                if data.antigravityProfiles.count > 1 {
+                    note("定时唤醒仅对当前已登录账号生效，不会后台自动切号。")
+                }
                 if isOn {
                     ForEach(AntigravityPool.allCases, id: \.self) { pool in
                         let savedModel = data.wakeModel(pool)

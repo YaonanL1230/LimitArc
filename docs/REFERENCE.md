@@ -177,17 +177,25 @@ Configure macOS notifications under **更多设置… → 通知提醒** (low qu
 
 ---
 
-## 6. Google Antigravity Read-Only Quota Monitoring
+## 6. Google Antigravity Quota & Multi-Account Switching
 
-LimitArc monitors only the single Google Antigravity account currently signed into the official local `agy` CLI:
+LimitArc supports enrolling and manually switching up to **8** of your own personal/work Google Antigravity accounts while enforcing five strict non-abuse boundaries so provider traffic matches standard single-account official CLI/Desktop usage:
 
-- **Non-invasive boundary**: Never reads/copies/mirrors Keychain OAuth tokens, never modifies Antigravity Desktop databases or configuration files, and never overrides `agy` environment variables or sandbox policies. Authentication is strictly handled by `agy` or Antigravity Desktop (with shortcuts in **账号管理** to launch Antigravity Desktop or open `agy -c` in Terminal).
-- **Read path**: Exclusively runs `agy -p /usage --output-format json` without direct `daily-cloudcode-pa.googleapis.com/v1internal:*` calls. Does not require an open Antigravity Desktop window or interactive CLI session.
-- **Dual-pool layout**: Groups 5-hour and weekly readings into **Gemini** and **Claude / GPT** sections; hover the left icon on each pool for the model list.
-- **Cadence & caching**: Polls at startup and every **15 minutes** (can be switched to **Antigravity 仅手动刷新（关闭后台轮询）** for manual-only refreshes). Manual **⌘R** has a 30-second cooldown. Snapshots live in `.local/antigravity-quota/` under key `current` (reused for 20s, 25s read deadline, 30s failure backoff).
-- **Rate-limit & restriction safeguards**:
-  - HTTP `429` or recognized CLI rate-limit errors trigger a persistent **30-minute cooldown** shared between the app and wake helper.
-  - HTTP `403` with `TOS_VIOLATION`, `PERMISSION_DENIED`, or disabled-account messages sets a persistent local restriction lock (key + timestamp only, no credentials/raw responses) and halts all automatic polling and scheduled wake until the user resolves the issue and triggers **手动恢复检查** (Manual Recovery Check).
+- **Five hard boundaries**:
+  1. **Zero third-party OAuth/API network calls**: Never sends OAuth tokens to `daily-cloudcode-pa`, `openidconnect.googleapis.com/v1/userinfo`, or custom OAuth refresh endpoints. All network traffic comes strictly from the unmodified official `agy` CLI or Antigravity Desktop.
+  2. **Zero environment or sandbox spoofing**: Never injects `SSH_CONNECTION`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`, or `sandbox-exec` wrappers.
+  3. **Active-only quota queries**: Only invokes `agy -p /usage --output-format json` for the currently active login; inactive profiles display only their last cached snapshot captured before switching out.
+  4. **Never edits Desktop `state.vscdb`**: Switching never writes synthetic rows to `state.vscdb`; it only backs up and clears lightweight auth caches (`needs-auth-cache.json`, `credential-user-scope*`, and legacy `~/.gemini/jetski-standalone-oauth-token`) to `.local/backups/antigravity-switch-*`.
+  5. **Zero auto-rotation & manual-only default**: No automatic low-quota switching or background multi-account wake. Quota polling defaults to **manual-only (`⌘R`)**, with an optional **Antigravity 后台轮询（每 15 分钟）** menu toggle for the active login only.
+- **Zero-network 3-tier identity & `/usr/bin/security -i` bridge**:
+  - Reads/writes the shared login Keychain item (`service = "gemini"`, `account = "antigravity"`) exclusively through `/usr/bin/security -i` over a private stdin pipe (credentials never appear in process arguments) and verifies byte-for-byte readback after writes.
+  - Extracts identity strictly locally: (1) JWT `id_token` `sub`/`email` claims in the credential JSON, (2) read-only `agy.onboarding.lastLoginUsername` from Desktop `app_storage.json`, (3) one-way SHA-256 fingerprint + optional 40-char custom display name persisted in `.local/antigravity-accounts/profiles.json` (`0700`/`0600`).
+- **Adaptive single vs. multi-account UI**:
+  - With **1 enrolled account**, the `Antigravity` popover tab hides the top quick-switch pill and displays the account's real name/email (with inline rename) and dual pools cleanly; the Medium desktop card keeps the right column titled `Antigravity`.
+  - With **2+ enrolled accounts**, the top quick-switch pill appears, all profiles list with active vs. cached dual-pool summaries (`缓存 · MM/dd HH:mm`), and the Medium desktop card column title appends the active name (`Antigravity · <name>`).
+- **Cadence, caching & safeguards**:
+  - Manual **⌘R** has a 30-second cooldown. Active snapshots live in `.local/antigravity-quota/` under key `current` (reused for 20s, 25s read deadline, 30s failure backoff) and sync to the active profile in `.local/antigravity-accounts/profiles.json`.
+  - **Rate-limit & restriction safeguards** (isolated per profile ID): HTTP `429` or recognized CLI rate-limit errors trigger a persistent **30-minute cooldown**; HTTP `403` with `TOS_VIOLATION`, `PERMISSION_DENIED`, or disabled-account messages sets a persistent local restriction lock until resolved and cleared via **手动恢复检查** (Manual Recovery Check).
 
 ---
 

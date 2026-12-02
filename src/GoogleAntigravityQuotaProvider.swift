@@ -9,6 +9,36 @@ struct AntigravityQuotaSnapshot: Equatable, Sendable, Codable {
     let groups: [AntigravityQuotaGroup]
     let fetchedAt: Date
     var subscriptionTier: String? = nil
+    var profileID: String? = nil
+
+    func hasEquivalentReading(to other: AntigravityQuotaSnapshot) -> Bool {
+        guard abs(fetchedAt.timeIntervalSince(other.fetchedAt)) < 1.0,
+              subscriptionTier == other.subscriptionTier,
+              groups.count == other.groups.count else {
+            return false
+        }
+        return zip(groups, other.groups).allSatisfy { lhs, rhs in
+            guard lhs.id == rhs.id,
+                  lhs.name == rhs.name,
+                  lhs.description == rhs.description,
+                  lhs.buckets.count == rhs.buckets.count else {
+                return false
+            }
+            return zip(lhs.buckets, rhs.buckets).allSatisfy { lb, rb in
+                let resetsMatch: Bool
+                switch (lb.resetTime, rb.resetTime) {
+                case (nil, nil): resetsMatch = true
+                case let (l?, r?): resetsMatch = abs(l.timeIntervalSince(r)) < 1.0
+                default: resetsMatch = false
+                }
+                return lb.id == rb.id
+                    && lb.name == rb.name
+                    && lb.window == rb.window
+                    && lb.remainingFraction == rb.remainingFraction
+                    && resetsMatch
+            }
+        }
+    }
 }
 
 struct AntigravityQuotaRead: Sendable {
@@ -261,10 +291,11 @@ func writePrivateAntigravityFile(_ data: Data, to url: URL) throws {
 actor GoogleAntigravityQuotaProvider {
     private let cli: AntigravityQuotaCLI
     private let customReader: (@Sendable () async throws -> AntigravityQuotaRead)?
-    private let accountID: String?
+    private var accountID: String?
+    private var profileID: String?
     private let now: @Sendable () -> Date
     private let disk: AntigravityQuotaCache?
-    private let requestGuard: AntigravityRequestGuard?
+    private var requestGuard: AntigravityRequestGuard?
     nonisolated let initialState: AntigravityQuotaState
     private var cached: AntigravityQuotaSnapshot?
     private var lastError: AntigravityQuotaError?
@@ -273,22 +304,33 @@ actor GoogleAntigravityQuotaProvider {
     private var verifiedCLI: (path: String, modified: Date?, until: Date)?
     private var refreshTask: Task<AntigravityQuotaState, Never>?
     private var refreshWaiters: Set<UUID> = []
+    private var contextGeneration: UInt64 = 0
 
     init(executableURL: URL? = nil, cacheURL: URL? = nil, timeout: Duration = .seconds(25),
-         accountID: String? = nil, reader: (@Sendable () async throws -> AntigravityQuotaRead)? = nil,
+         accountID: String? = nil, profileID: String? = nil,
+         reader: (@Sendable () async throws -> AntigravityQuotaRead)? = nil,
          requestGuard: AntigravityRequestGuard? = nil,
          now: @escaping @Sendable () -> Date = { Date() }) {
         self.accountID = accountID
+        self.profileID = profileID
         self.requestGuard = requestGuard
         self.cli = AntigravityQuotaCLI(executableURL: executableURL, timeout: timeout)
         self.customReader = reader
         self.now = now
         disk = cacheURL.map(AntigravityQuotaCache.init)
-        let snapshot = disk?.load().flatMap { $0.accountID == accountID ? $0 : nil }
+        let snapshot = disk?.load().flatMap {
+            Self.diskSnapshotMatchesContext($0, accountID: accountID, profileID: profileID) ? $0 : nil
+        }
         cached = snapshot
         let stale = Self.needsUpdate(snapshot, at: now())
         initialState = AntigravityQuotaState(status: snapshot == nil ? .idle : stale ? .stale : .success,
                                              snapshot: snapshot, isStale: stale, lastError: nil, retryAt: nil)
+    }
+
+    private static func diskSnapshotMatchesContext(_ snapshot: AntigravityQuotaSnapshot,
+                                                 accountID: String?,
+                                                 profileID: String?) -> Bool {
+        snapshot.accountID == accountID && (profileID == nil || snapshot.profileID == nil || snapshot.profileID == profileID)
     }
 
     private func readViaCLI() async throws -> AntigravityQuotaRead {
@@ -348,7 +390,7 @@ actor GoogleAntigravityQuotaProvider {
         }
         if refreshTask == nil,
            let onDisk = disk?.load(),
-           onDisk.accountID == accountID,
+           Self.diskSnapshotMatchesContext(onDisk, accountID: accountID, profileID: profileID),
            onDisk.fetchedAt > (cached?.fetchedAt ?? .distantPast) {
             cached = onDisk
             lastError = nil
@@ -387,6 +429,9 @@ actor GoogleAntigravityQuotaProvider {
         } else {
             guard !Task.isCancelled, recovery || shouldRefresh(force: force) else { return state() }
             if force && !recovery { lastManualAttempt = now() }
+            let generation = contextGeneration
+            let expectedAccountID = accountID
+            let expectedProfileID = profileID
             let created = Task {
                 do {
                     let reading: AntigravityQuotaRead
@@ -400,16 +445,20 @@ actor GoogleAntigravityQuotaProvider {
                         reading = try await readViaCLI()
                     }
                     try Task.checkCancellation()
-                    let snapshot = AntigravityQuotaSnapshot(accountID: accountID, groups: reading.groups,
-                                                           fetchedAt: now(), subscriptionTier: reading.subscriptionTier)
+                    guard self.contextGeneration == generation else { return self.state() }
+                    let snapshot = AntigravityQuotaSnapshot(accountID: expectedAccountID, groups: reading.groups,
+                                                           fetchedAt: now(), subscriptionTier: reading.subscriptionTier,
+                                                           profileID: expectedProfileID)
                     cached = snapshot
                     do { try disk?.save(snapshot) }
                     catch { NSLog("LimitArc could not save the Antigravity quota cache") }
                     lastError = nil
                     retryAt = nil
                 } catch is CancellationError {
+                    guard self.contextGeneration == generation else { return self.state() }
                     retryAt = max(retryAt ?? .distantPast, now().addingTimeInterval(5))
                 } catch {
+                    guard self.contextGeneration == generation else { return self.state() }
                     lastError = error as? AntigravityQuotaError ?? .processIO
                     if lastError == .rateLimited {
                         retryAt = requestGuard == nil ? now().addingTimeInterval(AntigravityRequestGuard.rateLimitCooldown) : nil
@@ -417,7 +466,9 @@ actor GoogleAntigravityQuotaProvider {
                         retryAt = now().addingTimeInterval(30)
                     }
                 }
-                refreshTask = nil
+                if self.contextGeneration == generation {
+                    refreshTask = nil
+                }
                 return state()
             }
             refreshTask = created
@@ -445,6 +496,41 @@ actor GoogleAntigravityQuotaProvider {
     func cancelRefresh() {
         refreshWaiters.removeAll()
         refreshTask?.cancel()
+    }
+
+    /// Replaces the active local CLI session context after switching accounts,
+    /// without issuing any automatic network request.
+    func replaceActiveContext(
+        accountID: String?,
+        profileID: String? = nil,
+        cachedSnapshot: AntigravityQuotaSnapshot?,
+        requestGuard: AntigravityRequestGuard?
+    ) -> AntigravityQuotaState {
+        contextGeneration &+= 1
+        cancelRefresh()
+        refreshTask = nil
+        self.accountID = accountID
+        self.profileID = profileID
+        self.requestGuard = requestGuard
+        self.lastError = nil
+        self.retryAt = nil
+        self.lastManualAttempt = nil
+        if var snap = cachedSnapshot {
+            snap.accountID = accountID
+            if let profileID {
+                snap.profileID = profileID
+            }
+            self.cached = snap
+            if let disk {
+                try? disk.save(snap)
+            }
+        } else {
+            self.cached = nil
+            if let disk {
+                try? FileManager.default.removeItem(at: disk.url)
+            }
+        }
+        return state()
     }
 }
 

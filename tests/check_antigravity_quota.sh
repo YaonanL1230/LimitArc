@@ -10,3 +10,7 @@ xcrun swiftc -swift-version 6 -D ANTIGRAVITY_WAKE_TESTING \
     "$ROOT/src/GoogleAntigravityQuotaProvider.swift" "$ROOT/src/AntigravityWake.swift" \
     "$ROOT/tests/antigravity_wake_checks.swift" -o "$BUILD/check-antigravity-wake"
 "$BUILD/check-antigravity-wake"
+xcrun swiftc -swift-version 6 "$ROOT/src/GoogleAntigravityQuotaProvider.swift" \
+    "$ROOT/src/AntigravityAccountStore.swift" \
+    "$ROOT/tests/antigravity_account_checks.swift" -o "$BUILD/check-antigravity-accounts"
+"$BUILD/check-antigravity-accounts"

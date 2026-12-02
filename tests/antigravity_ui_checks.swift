@@ -65,6 +65,8 @@ private final class MenuTestClock: @unchecked Sendable {
     defer { fixture.close() }
 
     assert(MenuApp.antigravityPollInterval == 900)
+    // Enable background polling inside this test fixture (manual-only is now the default).
+    preferences.set(false, forKey: "antigravityManualRefreshOnly")
     menu.pollAntigravityQuota()
     try await waitForMenu(timeout: 10) { FileManager.default.fileExists(atPath: reads.path) }
     fixture.sendKey("3")
@@ -178,7 +180,10 @@ private final class MenuTestClock: @unchecked Sendable {
         requestGuard: restriction,
         now: { quotaClock.now() }
     )
-    let menu = MenuApp(antigravityProvider: provider, preferences: preferences)
+    let suite = UUID().uuidString
+    let freshPreferences = UserDefaults(suiteName: suite)!
+    defer { freshPreferences.removePersistentDomain(forName: suite) }
+    let menu = MenuApp(antigravityProvider: provider, preferences: freshPreferences)
     menu.snapshot = codex
     menu.item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     defer { NSStatusBar.system.removeStatusItem(menu.item) }
@@ -189,25 +194,40 @@ private final class MenuTestClock: @unchecked Sendable {
     try await waitForMenu { fixture.moreButtonFrame != nil && menu.antigravityRefreshTask == nil }
     assert(menu.panelModel.data.quickSwitchChoices(for: .antigravity).isEmpty)
 
+    // Manual-only mode is the default: automatic poll skips until background polling is enabled.
+    let autoPollTitle = "Antigravity 后台轮询（每 15 分钟）"
+    assert(menu.antigravityManualRefreshOnly)
+    assert(menu.buildSettingsMenu().item(withTitle: autoPollTitle)?.state == .off)
     menu.pollAntigravityQuota()
+    try await waitForMenu { menu.antigravityRefreshTask == nil }
+    assert((try? String(contentsOf: callsFile, encoding: .utf8)) == nil)
+
+    // Explicit Cmd+R manual refresh works in default manual-only mode.
+    fixture.sendKey("r")
     try await waitForMenu { menu.antigravityRefreshTask == nil && menu.antigravityState?.snapshot != nil }
     let firstFetch = menu.antigravityState?.snapshot?.fetchedAt
     assert((try? String(contentsOf: callsFile, encoding: .utf8)) == "usage\n")
 
-    // Toggling manual-only mode skips automatic polls while keeping explicit Cmd+R manual refresh active.
-    let manualOnlyTitle = "Antigravity 仅手动刷新（关闭后台轮询）"
-    assert(menu.buildSettingsMenu().item(withTitle: manualOnlyTitle)?.state == .off)
+    // Subsequent automatic poll still skips while manual-only is active.
     quotaClock.advance(35)
-    menu.toggleAntigravityManualRefreshOnly()
-    assert(preferences.bool(forKey: "antigravityManualRefreshOnly"))
-    assert(menu.buildSettingsMenu().item(withTitle: manualOnlyTitle)?.state == .on)
     menu.pollAntigravityQuota()
     try await waitForMenu { menu.antigravityRefreshTask == nil }
     assert(menu.antigravityState?.snapshot?.fetchedAt == firstFetch)
     assert((try? String(contentsOf: callsFile, encoding: .utf8)) == "usage\n")
 
+    // Enabling background polling flips the menu checkmark and allows automatic polling.
+    menu.toggleAntigravityManualRefreshOnly()
+    assert(!freshPreferences.bool(forKey: "antigravityManualRefreshOnly"))
+    assert(menu.buildSettingsMenu().item(withTitle: autoPollTitle)?.state == .on)
+    quotaClock.advance(35)
+    menu.pollAntigravityQuota()
+    try await waitForMenu { (try? String(contentsOf: callsFile, encoding: .utf8)) == "usage\nusage\n" }
+    menu.toggleAntigravityManualRefreshOnly()
+    assert(menu.antigravityManualRefreshOnly)
+
     // Verify 403 restriction pauses automatic refreshes until manual recovery succeeds.
     try Data("1".utf8).write(to: failRestricted)
+    quotaClock.advance(35)
     fixture.sendKey("r")
     try await waitForMenu { menu.antigravityRefreshTask == nil && menu.antigravityState?.lastError == .providerRestricted }
     assert(AntigravityQuotaPresentation(state: menu.antigravityState, isRefreshing: false)
@@ -226,7 +246,9 @@ private final class MenuTestClock: @unchecked Sendable {
     try await waitForMenu { menu.antigravityRefreshTask == nil && menu.antigravityState?.lastError == nil }
     assert(!manager.antigravityProviderRestricted)
     menu.accountManagerWindow?.close()
-    menu.toggleAntigravityManualRefreshOnly()
+    try await checkAdaptiveSingleAndMultiAntigravityUI(codex: codex, snapshot: menu.antigravityState?.snapshot)
+    try await checkAntigravityAccountEnrollmentIsolation(codex: codex, sampleGroups: menu.antigravityState?.snapshot?.groups ?? [])
+    try await checkAntigravitySwitchDesktopRelaunch(codex: codex)
 
     // Subscription tier badge renders only when reported.
     let proSnapshot = AntigravityQuotaSnapshot(
@@ -264,7 +286,352 @@ private final class MenuTestClock: @unchecked Sendable {
     assert(menu.panelModel.data.wakeModel(.gemini) == "gemini-3.8-flash-medium")
     assert(menu.panelModel.data.wakeModel(.claudeGPT) == nil)
     assert(menu.panelModel.data.period("11:30", for: .antigravity).text == "窗口已开启")
+    // Verify adaptive single-account vs multi-account UI behavior.
+    let multiSnapshot = AntigravityQuotaSnapshot(
+        accountID: "p1",
+        groups: menu.antigravityState?.snapshot?.groups ?? [],
+        fetchedAt: quotaClock.now().addingTimeInterval(-120),
+        subscriptionTier: "Google AI Pro"
+    )
+    let p1 = AntigravityProfileSummary(
+        id: "p1", email: "personal@example.invalid", displayName: "个人 Pro",
+        effectiveTitle: "个人 Pro", isCurrent: true,
+        lastQuotaSnapshot: multiSnapshot, lastActiveAt: quotaClock.now()
+    )
+    let p2 = AntigravityProfileSummary(
+        id: "p2", email: "work@example.invalid", displayName: nil,
+        effectiveTitle: "work", isCurrent: false,
+        lastQuotaSnapshot: multiSnapshot, lastActiveAt: quotaClock.now().addingTimeInterval(-3600)
+    )
+    menu.antigravityProfiles = [p1]
+    menu.publishPopover()
+    assert(menu.panelModel.data.quickSwitchChoices(for: .antigravity).isEmpty,
+           "Single Antigravity profile hides quick-switch pill")
+    assert(LimitArcWidgetSnapshot(popover: menu.panelModel.data).hasMultipleAntigravityProfiles == nil)
+    assert(LimitArcWidgetSnapshot(popover: menu.panelModel.data).antigravityAccounts.first?.name == "个人 Pro")
+    menu.openAccountManager()
+    assert(menu.accountManagerModel?.antigravityItems.count == 1)
+    assert(menu.accountManagerModel?.antigravityItems.first?.effectiveTitle == "个人 Pro")
+    menu.accountManagerWindow?.close()
+
+    menu.antigravityProfiles = [p1, p2]
+    menu.publishPopover()
+    let choices = menu.panelModel.data.quickSwitchChoices(for: .antigravity)
+    assert(choices.map(\.title) == ["个人 Pro", "work"], "2+ profiles show quick-switch pills")
+    let widgetMulti = LimitArcWidgetSnapshot(popover: menu.panelModel.data)
+    assert(widgetMulti.hasMultipleAntigravityProfiles == true && widgetMulti.antigravityAccounts.first?.name == "个人 Pro")
+    menu.openAccountManager()
+    assert(menu.accountManagerModel?.antigravityItems.count == 2)
+    assert(menu.accountManagerModel?.antigravityItems[0].isCurrent == true && menu.accountManagerModel?.antigravityItems[0].canRemove == false)
+    assert(menu.accountManagerModel?.antigravityItems[1].isCurrent == false && menu.accountManagerModel?.antigravityItems[1].canRemove == true)
+    assert(menu.accountManagerModel?.antigravityItems[1].quotaSummary.contains("缓存") == true)
+    menu.accountManagerWindow?.close()
+
     print("Antigravity single-session checks passed: manual-only mode, 403 restriction recovery, tierless display, and wake controls.")
+}
+
+@MainActor private func checkAntigravityAccountEnrollmentIsolation(
+    codex: Snapshot,
+    sampleGroups: [AntigravityQuotaGroup]
+) async throws {
+    final class MockUIKeychain: AntigravityKeychainAccessing, @unchecked Sendable {
+        private let lock = NSLock()
+        var stored: String?
+        init(stored: String?) { self.stored = stored }
+        func readCredential() throws -> String? { lock.withLock { stored } }
+        func writeCredential(_ blob: String) throws { lock.withLock { stored = blob } }
+    }
+    func b64url(_ dict: [String: Any]) -> String {
+        let data = try! JSONSerialization.data(withJSONObject: dict)
+        return data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+    func makeBlob(token: String, sub: String, email: String) -> String {
+        let jwt = "\(b64url(["alg": "RS256", "typ": "JWT"])).\(b64url(["sub": sub, "email": email])).sig"
+        let payload: [String: Any] = ["refresh_token": token, "access_token": "at-\(token)", "id_token": jwt]
+        return String(decoding: try! JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), as: UTF8.self)
+    }
+
+    let temp = FileManager.default.temporaryDirectory.appendingPathComponent("limitArc-ui-agy-iso-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temp) }
+
+    let blob1 = makeBlob(token: "rt-ui-1", sub: "sub-ui-1", email: "ui-one@example.invalid")
+    let blob2 = makeBlob(token: "rt-ui-2", sub: "sub-ui-2", email: "ui-two@example.invalid")
+    let keychain = MockUIKeychain(stored: blob1)
+    let store = AntigravityAccountStore(
+        rootURL: temp,
+        keychain: keychain,
+        appStorageURLs: [],
+        appSupportDirs: [],
+        geminiDir: temp.appendingPathComponent("gemini")
+    )
+    let cacheURL = temp.appendingPathComponent("current.json")
+    let now = Date()
+    let snap1 = AntigravityQuotaSnapshot(
+        accountID: AntigravityQuotaSnapshot.currentAccountID,
+        groups: sampleGroups,
+        fetchedAt: now,
+        subscriptionTier: "Google AI Pro"
+    )
+    try writePrivateAntigravityFile(JSONEncoder().encode(snap1), to: cacheURL)
+    let provider = GoogleAntigravityQuotaProvider(
+        cacheURL: cacheURL,
+        accountID: AntigravityQuotaSnapshot.currentAccountID
+    )
+
+    let suite = UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    let menu = MenuApp(antigravityProvider: provider, antigravityStore: store, preferences: prefs)
+    menu.snapshot = codex
+    menu.item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    defer { NSStatusBar.system.removeStatusItem(menu.item) }
+
+    let syncedFirst = await menu.syncCurrentAntigravityProfile(enrollIfMissing: true)
+    assert(syncedFirst && menu.antigravityProfiles.count == 1)
+    let id1 = menu.antigravityProfiles[0].id
+    assert(menu.antigravityProfiles[0].lastQuotaSnapshot?.profileID == id1)
+
+    // Externally sign into account 2 and invoke enrollCurrentAntigravity: account 1's snapshot must NOT leak to account 2.
+    keychain.stored = blob2
+    menu.enrollCurrentAntigravity()
+    try await waitForMenu { menu.antigravityProfiles.count == 2 }
+    assert(menu.antigravityState?.snapshot == nil, "New account 2 must not inherit account 1's active snapshot")
+    let p1After = menu.antigravityProfiles.first { $0.id == id1 }!
+    let p2After = menu.antigravityProfiles.first { $0.id != id1 }!
+    assert(p1After.lastQuotaSnapshot?.profileID == id1)
+    assert(p2After.lastQuotaSnapshot == nil, "Enrolling account 2 must leave its lastQuotaSnapshot nil")
+
+    // Give account 2 its own distinct snapshot, then externally switch back to account 1.
+    let snap2 = AntigravityQuotaSnapshot(
+        accountID: AntigravityQuotaSnapshot.currentAccountID,
+        groups: [],
+        fetchedAt: now.addingTimeInterval(60),
+        profileID: p2After.id
+    )
+    try store.recordQuota(snap2, forProfileID: p2After.id)
+    _ = await provider.replaceActiveContext(
+        accountID: AntigravityQuotaSnapshot.currentAccountID,
+        profileID: p2After.id,
+        cachedSnapshot: snap2,
+        requestGuard: nil
+    )
+    menu.antigravityState = await provider.state()
+    menu.antigravityProfiles = store.summaries()
+
+    keychain.stored = blob1
+    let switchedBack = await menu.syncCurrentAntigravityProfile(enrollIfMissing: true)
+    assert(switchedBack)
+    assert(menu.antigravityState?.snapshot?.profileID == id1)
+    assert(menu.antigravityState?.snapshot?.groups.count == sampleGroups.count)
+    let stored2 = store.summaries().first { $0.id == p2After.id }!
+    assert(stored2.lastQuotaSnapshot?.groups.isEmpty == true && stored2.lastQuotaSnapshot?.profileID == p2After.id)
+    print("Antigravity account enrollment & external-switch isolation UI checks passed.")
+}
+
+@MainActor private func checkAntigravitySwitchDesktopRelaunch(codex: Snapshot) async throws {
+    final class MockSwitchKeychain: AntigravityKeychainAccessing, @unchecked Sendable {
+        private let lock = NSLock()
+        var stored: String?
+        init(stored: String?) { self.stored = stored }
+        func readCredential() throws -> String? { lock.withLock { stored } }
+        func writeCredential(_ blob: String) throws { lock.withLock { stored = blob } }
+    }
+    final class MockDesktopState: @unchecked Sendable {
+        var bundleURL: URL?
+        var running = false
+        var terminateCalls = 0
+        var openCalls: [URL?] = []
+        var openResult = true
+        var stayRunningAfterTerminate = false
+        var nextAction: AntigravityDesktopSwitchAction = .cancel
+        var errors: [(title: String, details: String)] = []
+
+        func makeHooks() -> AntigravityDesktopSwitchHooks {
+            AntigravityDesktopSwitchHooks(
+                runningDesktopBundleURLs: { [weak self] in
+                    guard let self, self.running else { return [] }
+                    return [self.bundleURL]
+                },
+                confirmRunningDesktop: { [weak self] _ in
+                    self?.nextAction ?? .cancel
+                },
+                terminateRunningDesktop: { [weak self] in
+                    guard let self else { return }
+                    self.terminateCalls += 1
+                    if !self.stayRunningAfterTerminate {
+                        self.running = false
+                    }
+                },
+                isDesktopRunning: { [weak self] in
+                    self?.running ?? false
+                },
+                openDesktop: { [weak self] url in
+                    guard let self else { return false }
+                    self.openCalls.append(url)
+                    if self.openResult { self.running = true }
+                    return self.openResult
+                },
+                isCLIRunning: { false },
+                reportError: { [weak self] _, title, details, _ in
+                    self?.errors.append((title, details))
+                },
+                exitTimeout: 0.06,
+                pollInterval: .milliseconds(10),
+                relaunchDelay: .milliseconds(10)
+            )
+        }
+    }
+    func b64url(_ dict: [String: Any]) -> String {
+        let data = try! JSONSerialization.data(withJSONObject: dict)
+        return data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+    func makeBlob(token: String, sub: String, email: String) -> String {
+        let jwt = "\(b64url(["alg": "RS256", "typ": "JWT"])).\(b64url(["sub": sub, "email": email])).sig"
+        let payload: [String: Any] = ["refresh_token": token, "access_token": "at-\(token)", "id_token": jwt]
+        return String(decoding: try! JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]), as: UTF8.self)
+    }
+
+    // 1. Alert buttons & response mapping
+    let alert = MenuApp.antigravityRunningDesktopAlert(targetTitle: "美--jio")
+    assert(alert.buttons.map(\.title) == ["切换并重启桌面端", "仅退出并切换", "取消"])
+    assert(alert.buttons[2].keyEquivalent == "\u{1b}")
+    assert(AntigravityDesktopSwitchAction.fromAlertResponse(.alertFirstButtonReturn) == .switchAndRelaunch)
+    assert(AntigravityDesktopSwitchAction.fromAlertResponse(.alertSecondButtonReturn) == .switchOnly)
+    assert(AntigravityDesktopSwitchAction.fromAlertResponse(.alertThirdButtonReturn) == .cancel)
+
+    let temp = FileManager.default.temporaryDirectory.appendingPathComponent("limitArc-ui-agy-relaunch-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temp) }
+
+    let blobA = makeBlob(token: "rt-relaunch-a", sub: "sub-relaunch-a", email: "relaunch-a@example.invalid")
+    let blobB = makeBlob(token: "rt-relaunch-b", sub: "sub-relaunch-b", email: "relaunch-b@example.invalid")
+    let keychain = MockSwitchKeychain(stored: blobB)
+    let store = AntigravityAccountStore(
+        rootURL: temp,
+        keychain: keychain,
+        appStorageURLs: [],
+        appSupportDirs: [],
+        geminiDir: temp.appendingPathComponent("gemini")
+    )
+    let regB = try store.syncCurrentFromKeychain(enrollIfMissing: true)
+    let idB = regB.registry.activeProfileID!
+    keychain.stored = blobA
+    let regA = try store.syncCurrentFromKeychain(enrollIfMissing: true)
+    let idA = regA.registry.activeProfileID!
+
+    let provider = GoogleAntigravityQuotaProvider(
+        cacheURL: temp.appendingPathComponent("current.json"),
+        accountID: AntigravityQuotaSnapshot.currentAccountID,
+        profileID: idA
+    )
+    let suite = UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    let menu = MenuApp(antigravityProvider: provider, antigravityStore: store, preferences: prefs)
+    menu.snapshot = codex
+    menu.item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    defer { NSStatusBar.system.removeStatusItem(menu.item) }
+    menu.antigravityProfiles = store.summaries()
+
+    let desktopURL = temp.appendingPathComponent("CustomAntigravity.app")
+    let state = MockDesktopState()
+    state.bundleURL = desktopURL
+
+    // 2. Cancel does not terminate or switch
+    state.running = true
+    state.nextAction = .cancel
+    let cancelledTask = menu.performAntigravityAccountSwitch(idB, fromManager: false, hooks: state.makeHooks())
+    assert(cancelledTask == nil)
+    assert(state.terminateCalls == 0 && state.openCalls.isEmpty)
+    assert(store.activeProfile()?.id == idA && keychain.stored == blobA)
+
+    // 3. Switch & relaunch terminates, switches Keychain, and relaunches captured bundle URL
+    state.nextAction = .switchAndRelaunch
+    let relaunchTask = menu.performAntigravityAccountSwitch(idB, fromManager: false, hooks: state.makeHooks())
+    assert(relaunchTask != nil)
+    await relaunchTask?.value
+    assert(state.terminateCalls == 1)
+    assert(state.openCalls == [desktopURL])
+    assert(state.running == true)
+    assert(store.activeProfile()?.id == idB && keychain.stored == blobB)
+    assert(menu.agyFeedbackMessage?.contains("并重启桌面端") == true)
+    assert(state.errors.isEmpty)
+
+    // 4. Exit timeout aborts switch cleanly without touching Keychain or active profile
+    state.running = true
+    state.stayRunningAfterTerminate = true
+    state.nextAction = .switchAndRelaunch
+    let timeoutTask = menu.performAntigravityAccountSwitch(idA, fromManager: false, hooks: state.makeHooks())
+    assert(timeoutTask != nil)
+    await timeoutTask?.value
+    assert(state.terminateCalls == 2)
+    assert(state.openCalls.count == 1, "Timed-out desktop exit must not relaunch or switch")
+    assert(store.activeProfile()?.id == idB && keychain.stored == blobB)
+    assert(state.errors.count == 1 && state.errors[0].title == "Antigravity 桌面端尚未退出")
+
+    // 5. Switch only terminates desktop, switches profile, and does NOT relaunch
+    state.stayRunningAfterTerminate = false
+    state.running = true
+    state.nextAction = .switchOnly
+    let switchOnlyTask = menu.performAntigravityAccountSwitch(idA, fromManager: false, hooks: state.makeHooks())
+    assert(switchOnlyTask != nil)
+    await switchOnlyTask?.value
+    assert(state.terminateCalls == 3)
+    assert(state.openCalls.count == 1, "Switch-only must not relaunch desktop")
+    assert(state.running == false)
+    assert(store.activeProfile()?.id == idA && keychain.stored == blobA)
+    assert(menu.agyFeedbackMessage?.contains("并重启桌面端") == false)
+
+    // 6. Relaunch failure keeps profile switched and reports error
+    state.running = true
+    state.openResult = false
+    state.nextAction = .switchAndRelaunch
+    let failRelaunchTask = menu.performAntigravityAccountSwitch(idB, fromManager: false, hooks: state.makeHooks())
+    assert(failRelaunchTask != nil)
+    await failRelaunchTask?.value
+    assert(state.openCalls.count == 2)
+    assert(store.activeProfile()?.id == idB && keychain.stored == blobB)
+    assert(state.errors.count == 2 && state.errors[1].title == "账号已切换，但无法重启 Antigravity 桌面端")
+
+    print("Antigravity desktop relaunch switch checks passed.")
+}
+
+@MainActor private func checkAdaptiveSingleAndMultiAntigravityUI(codex: Snapshot, snapshot: AntigravityQuotaSnapshot?) async throws {
+    let model = PopoverViewModel()
+    model.data.snapshot = codex
+    model.data.antigravityAvailable = true
+    let now = Date()
+    let snap = snapshot ?? AntigravityQuotaSnapshot(accountID: "p1", groups: [], fetchedAt: now)
+    model.data.antigravityState = AntigravityQuotaState(status: .success, snapshot: snap, isStale: false, lastError: nil, retryAt: nil)
+
+    let p1 = AntigravityProfileSummary(id: "p1", email: "personal@example.invalid", displayName: "个人",
+                                       effectiveTitle: "个人", isCurrent: true, lastQuotaSnapshot: snap, lastActiveAt: now)
+    let p2 = AntigravityProfileSummary(id: "p2", email: "work@example.invalid", displayName: "工作",
+                                       effectiveTitle: "工作", isCurrent: false, lastQuotaSnapshot: snap, lastActiveAt: now)
+    model.data.antigravityProfiles = [p1]
+    model.select(.antigravity)
+    let fixture = PopoverFixture(host: PopoverHost(model: model, visibleFrame: { NSRect(x: 0, y: 0, width: 1280, height: 900) }))
+    defer { fixture.close() }
+    try await waitForMenu { fixture.scrollView?.documentView?.bounds.height ?? 0 > 120 }
+    let singleHeight = fixture.scrollView!.documentView!.bounds.height
+    assert(fixture.quickSwitch == nil, "Single profile keeps top bar free of quick-switch pill")
+
+    model.data.antigravityProfiles = [p1, p2]
+    try await waitForMenu { fixture.quickSwitch != nil && (fixture.scrollView?.documentView?.bounds.height ?? 0) > singleHeight + 30 }
+    var triggeredID: String?
+    model.onAction = { action in
+        if case .selectAntigravityAccount(let id) = action { triggeredID = id }
+    }
+    model.onAction(.selectAntigravityAccount("p2"))
+    assert(triggeredID == "p2")
+    print("Antigravity adaptive single/multi-account UI checks passed.")
 }
 
 @MainActor private func checkFullAntigravityLayout(codex: Snapshot) async throws {

@@ -16,7 +16,7 @@
 
 ---
 
-LimitArc is a native SwiftUI/AppKit macOS utility for switching between **your own** personal and work ChatGPT/Codex accounts (up to 8 isolated profiles), routing custom OpenAI Responses-compatible APIs, and monitoring your active local Google Antigravity CLI session via the official `agy` CLI.
+LimitArc is a native SwiftUI/AppKit macOS utility for switching between **your own** personal and work ChatGPT/Codex accounts (up to 8 isolated profiles), routing custom OpenAI Responses-compatible APIs, and managing your personal/work Google Antigravity accounts (up to 8 profiles) with strictly active-only quota checks via the official `agy` CLI.
 
 > [!NOTE]
 > **Intended scope & UI language:** LimitArc is built strictly for single-user workflow visibility and convenience—not for multi-user credential sharing, account pooling, or automated bulk rotation to bypass provider rate limits. Scheduled wake and active API health probes are **opt-in (off by default)**. The app's UI labels are currently in **Simplified Chinese**.
@@ -115,7 +115,7 @@ Clone https://github.com/YaonanL1230/LimitArc.git into a permanent folder (e.g.,
 ## Key Features
 
 - **Seamless Codex & API Switching** — Switch cleanly between up to 8 isolated personal/work ChatGPT logins or custom OpenAI Responses-compatible APIs without re-authenticating, with automatic backup of `~/.codex/` state.
-- **Unified Dual-Service Quota Visibility** — View Codex 5-hour and weekly quotas (plus reset card balances and 7-day local usage stats) side-by-side with read-only Google Antigravity **Gemini** and **Claude / GPT** dual-pool quotas.
+- **Unified Dual-Service Quota & Multi-Account Switching** — View Codex 5-hour and weekly quotas (plus reset card balances and 7-day local usage stats) alongside Google Antigravity **Gemini** and **Claude / GPT** dual-pool quotas. Antigravity stays minimal with 1 account and expands to a multi-account view at 2+ accounts while checking only the active login via `agy`.
 - **Menu Bar Popover & Floating Dual-Lens Orb** — Glance at real-time status from the menu bar icon, expand the 2+2 symmetric desktop card on hover or click, and get burn-rate tooltips, low-quota switch suggestions, and OpenAI/Google status badges.
 - **API Connection Health & Outage Stats** — Track every saved API route passively from local Codex logs, or opt into periodic active health checks with an hourly, weekly, and heatmap disconnection dashboard.
 - **Opt-In Scheduled Wake & Sleep Protection** — Configure up to two daily wake slots synchronized 1 minute early via `pmset`, protected against duplicates and premature sleep (see [docs/REFERENCE.md](docs/REFERENCE.md) for protocol and ledger details).
@@ -141,15 +141,15 @@ Clone https://github.com/YaonanL1230/LimitArc.git into a permanent folder (e.g.,
 
 ## Privacy, Security & Local Data
 
-- **Local-only private state**: Accounts (`.local/accounts/`), API keys (`.local/state/api-keys/`), SQLite ledgers, quota snapshots, and backups live under `.local/` (git-ignored) and are written atomically with `0700` directory and `0600` file permissions.
-- **Non-invasive Antigravity integration**: LimitArc **never** reads, copies, or mirrors macOS Keychain OAuth tokens, **never** edits Antigravity Desktop databases or configs, and only runs the unmodified official `agy` CLI in your normal environment.
+- **Local-only private state**: Codex accounts (`.local/accounts/`), Antigravity profiles (`.local/antigravity-accounts/`), API keys (`.local/state/api-keys/`), SQLite ledgers, quota snapshots, and backups live under `.local/` (git-ignored) and are written atomically with `0700` directory and `0600` file permissions.
+- **Compliant Antigravity boundary**: LimitArc **never** sends Antigravity OAuth tokens to third-party endpoints (`userinfo` / `daily-cloudcode-pa`), **never** spoofs `SSH_CONNECTION` or `sandbox-exec`, **never** modifies Antigravity Desktop's `state.vscdb`, and **never** queries inactive accounts. Account enrollment/switching uses `/usr/bin/security -i` over a private stdin pipe with zero-network local identity parsing and minimal auth-cache cleanup; all traffic comes solely from the unmodified official `agy` CLI or Desktop app.
 - **Built-in rate-limit & safety guards**:
   - **403 persistent restriction lock**: Halts automatic Antigravity polling and scheduled wake on restriction responses until resolved and explicitly cleared via **Manual Recovery Check (`手动恢复检查`)**.
   - **429 automatic 30-minute cooldown**: Shared across the menu app and wake helper to prevent repeated requests during rate limits.
   - **Bounded random jitter**: Applied automatically to opt-in scheduled wake runs.
 - **Opt-in network & power behavior**:
-  - Background polling reads quotas via `codex` app-server (`30s`), `agy` (`15m`, can be set to manual-only), and public OpenAI/Google Cloud status feeds.
-  - Scheduled wake and active API health probes are **disabled by default** and never run unless explicitly enabled.
+  - Antigravity quota refresh defaults to **manual-only (`⌘R`)**, with an optional 15-minute low-frequency poll toggle for the active account only. Codex polls `codex` app-server (`30s`) and public OpenAI/Google Cloud status feeds.
+  - Scheduled wake (active account only) and active API health probes are **disabled by default** and never run unless explicitly enabled.
   - `pmset` power-wake sync runs only on explicit user setup or when noninteractive `sudo -n` is already permitted; LimitArc installs **no root helper or passwordless sudo rule**.
 
 | Directory | Git Status | Contents |
@@ -175,8 +175,8 @@ bash tests/run_all.sh
 
 ## FAQ
 
-1. **Why is Antigravity read-only for the active CLI session instead of supporting one-click account switching?**
-   To respect Google's terms and keep strict security boundaries, LimitArc never reads macOS Keychain OAuth tokens or modifies Antigravity Desktop databases/configs. Switch accounts inside the official `agy` CLI (e.g., `/logout` and sign in) or Antigravity Desktop, then press `⌘R` to refresh.
+1. **Why does Antigravity only refresh the active account manually instead of polling all accounts or auto-rotating?**
+   To match normal single-account CLI usage and avoid triggering provider abuse checks, LimitArc never calls Google OAuth/userinfo/cloudcode APIs directly, never writes to `state.vscdb`, and never polls or wakes inactive accounts in the background. Inactive rows show only the last cached snapshot captured before switching; press `⌘R` after switching to query the new active login via `agy`.
 2. **Why build from source instead of downloading a prebuilt `.dmg`?**
    Building locally with Apple Command Line Tools avoids macOS Gatekeeper quarantine warnings without requiring paid Apple Developer notarization, and binds the bundle directly to your local Python interpreter and checkout path.
 3. **Will an English app UI be supported?**

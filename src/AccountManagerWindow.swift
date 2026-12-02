@@ -39,12 +39,26 @@ final class AccountManagerModel: ObservableObject {
         let removeDisabledReason: String?
     }
 
+    struct AntigravityItem: Identifiable, Equatable {
+        let id: String
+        let email: String?
+        let effectiveTitle: String
+        let isCurrent: Bool
+        let wakeEnabled: Bool
+        let quotaSummary: String
+        let canRemove: Bool
+        let removeDisabledReason: String?
+    }
+
     @Published var selectedTab: FilterTab = .all
     @Published var chatgptItems: [ChatGPTItem] = []
+    @Published var antigravityItems: [AntigravityItem] = []
     @Published var apiItems: [APIItem] = []
     @Published var monitoredRouteID = ""
     @Published var monitoredRouteAutomaticChecks = false
     @Published var agyAvailable = false
+    @Published var antigravityStoreEnabled = false
+    @Published var canAddAntigravity = false
     @Published var antigravityQuotaSummary = "尚无额度数据"
     @Published var antigravityWakeEnabled = false
     @Published var antigravityProviderRestricted = false
@@ -58,6 +72,11 @@ final class AccountManagerModel: ObservableObject {
     var onRenameChatGPT: ((String) -> Void)?
     var onRemoveChatGPT: ((String) -> Void)?
 
+    var onAddAntigravity: (() -> Void)?
+    var onEnrollCurrentAntigravity: (() -> Void)?
+    var onSwitchAntigravity: ((String) -> Void)?
+    var onRenameAntigravity: ((String) -> Void)?
+    var onRemoveAntigravity: ((String) -> Void)?
     var onToggleAntigravityWake: ((Bool) -> Void)?
     var onRecoverAntigravity: (() -> Void)?
     var onOpenAntigravityDesktop: (() -> Void)?
@@ -111,6 +130,10 @@ struct AccountManagerView: View {
 
                 Menu {
                     Button("ChatGPT 订阅账号…") { model.onAddChatGPT?() }
+                    if model.antigravityStoreEnabled {
+                        Button("Google Antigravity 账号…") { model.onAddAntigravity?() }
+                            .disabled(!model.canAddAntigravity)
+                    }
                     Divider()
                     Button("Codex 自定义 API…") { model.onAddAPI?() }
                 } label: {
@@ -177,7 +200,11 @@ struct AccountManagerView: View {
     private var summaryFooter: String {
         var parts = ["\(model.chatgptItems.count) 个 ChatGPT", "\(model.apiItems.count) 个自定义 API"]
         if model.agyAvailable {
-            parts.append("Antigravity 当前 CLI 只读监控")
+            if model.antigravityItems.isEmpty {
+                parts.append("Antigravity 当前 CLI 只读监控")
+            } else {
+                parts.append("\(model.antigravityItems.count) 个 Antigravity")
+            }
         }
         return "共 " + parts.joined(separator: " · ") + "（增删改后实时同步到主界面）"
     }
@@ -218,10 +245,21 @@ struct AccountManagerView: View {
     private var antigravitySection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text("Google Antigravity（当前 CLI 会话）")
+                let heading = model.antigravityItems.isEmpty
+                    ? "Google Antigravity（当前 CLI 会话）"
+                    : "Google Antigravity（\(model.antigravityItems.count)）"
+                Text(heading)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
+                if model.antigravityStoreEnabled {
+                    Button("收录当前登录") { model.onEnrollCurrentAntigravity?() }
+                        .controlSize(.small)
+                        .disabled(model.isBusy || !model.canAddAntigravity && model.antigravityItems.isEmpty)
+                    Button("添加账号…") { model.onAddAntigravity?() }
+                        .controlSize(.small)
+                        .disabled(model.isBusy || !model.canAddAntigravity)
+                }
                 if model.canOpenAntigravityDesktop {
                     Button("打开桌面端") { model.onOpenAntigravityDesktop?() }
                         .controlSize(.small)
@@ -232,56 +270,80 @@ struct AccountManagerView: View {
                     .disabled(model.isBusy)
             }
 
+            Text("支持收录最多 \(AntigravityAccountStore.maxProfiles) 个本人个人/工作账号；永远仅查询当前已登录账号额度，不后台轮换。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 12) {
-                    Image(systemName: "sparkles")
-                        .font(.title3)
-                        .foregroundStyle(Color.accentColor)
-                        .frame(width: 24)
+                if model.antigravityItems.isEmpty {
+                    HStack(spacing: 12) {
+                        Image(systemName: "sparkles")
+                            .font(.title3)
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 24)
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text("当前 Antigravity CLI")
-                                .font(.headline)
-                                .lineLimit(1)
-                            if model.antigravityProviderRestricted {
-                                Text("自动请求已暂停")
-                                    .font(.caption2.weight(.medium))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Capsule().fill(Color.orange.opacity(0.16)))
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text("当前 Antigravity CLI")
+                                    .font(.headline)
+                                    .lineLimit(1)
+                                if model.antigravityProviderRestricted {
+                                    Text("自动请求已暂停")
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(Color.orange.opacity(0.16)))
+                                }
+                                activeBadge
                             }
-                            activeBadge
+                            Text(model.antigravityQuotaSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
-                        Text(model.antigravityQuotaSummary)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
 
-                    Spacer()
+                        Spacer()
 
-                    HStack(spacing: 4) {
-                        Text("唤醒")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Toggle(
-                            "自动唤醒",
-                            isOn: Binding(
-                                get: { model.antigravityWakeEnabled },
-                                set: { newValue in model.onToggleAntigravityWake?(newValue) }
+                        HStack(spacing: 4) {
+                            Text("唤醒")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Toggle(
+                                "自动唤醒",
+                                isOn: Binding(
+                                    get: { model.antigravityWakeEnabled },
+                                    set: { newValue in model.onToggleAntigravityWake?(newValue) }
+                                )
                             )
-                        )
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .disabled(model.isBusy)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(model.isBusy)
+                        }
+                        .help("开启或关闭当前 Antigravity CLI 会话的每日定时自动唤醒")
                     }
-                    .help("开启或关闭当前 Antigravity CLI 会话的每日定时自动唤醒")
+                    .padding(12)
+                    .background(cardBackground(isCurrent: true))
+                } else {
+                    ForEach(model.antigravityItems) { item in
+                        let subtitle = [item.email, item.quotaSummary].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                        accountCard(
+                            icon: "sparkles",
+                            title: item.effectiveTitle,
+                            badge: item.isCurrent && model.antigravityProviderRestricted ? "自动请求已暂停" : nil,
+                            isCurrent: item.isCurrent,
+                            subtitle: subtitle,
+                            wakeEnabled: item.isCurrent ? item.wakeEnabled : nil,
+                            onToggleWake: item.isCurrent ? { enabled in model.onToggleAntigravityWake?(enabled) } : nil,
+                            onSwitch: item.isCurrent ? nil : { model.onSwitchAntigravity?(item.id) },
+                            onRename: { model.onRenameAntigravity?(item.id) },
+                            canRemove: item.canRemove,
+                            removeHelp: item.removeDisabledReason ?? "移除此 Antigravity 账号",
+                            onRemove: { model.onRemoveAntigravity?(item.id) }
+                        )
+                    }
                 }
-                .padding(12)
-                .background(cardBackground(isCurrent: true))
 
                 if model.antigravityProviderRestricted {
                     HStack {
@@ -432,8 +494,8 @@ struct AccountManagerView: View {
         badge: String?,
         isCurrent: Bool,
         subtitle: String,
-        wakeEnabled: Bool,
-        onToggleWake: @escaping (Bool) -> Void,
+        wakeEnabled: Bool?,
+        onToggleWake: ((Bool) -> Void)?,
         onSwitch: (() -> Void)?,
         onRename: @escaping () -> Void,
         canRemove: Bool,
@@ -471,23 +533,25 @@ struct AccountManagerView: View {
 
             Spacer()
 
-            HStack(spacing: 4) {
-                Text("唤醒")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Toggle(
-                    "自动唤醒",
-                    isOn: Binding(
-                        get: { wakeEnabled },
-                        set: { newValue in onToggleWake(newValue) }
+            if let wakeEnabled, let onToggleWake {
+                HStack(spacing: 4) {
+                    Text("唤醒")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Toggle(
+                        "自动唤醒",
+                        isOn: Binding(
+                            get: { wakeEnabled },
+                            set: { newValue in onToggleWake(newValue) }
+                        )
                     )
-                )
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .disabled(model.isBusy)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(model.isBusy)
+                }
+                .help("开启或关闭每日定时自动唤醒")
             }
-            .help("开启或关闭每日定时自动唤醒")
 
             if let onSwitch {
                 Button("切换", action: onSwitch)

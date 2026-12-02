@@ -20,8 +20,9 @@ extension DesktopCardSnapshot {
            let quota = state.snapshot {
             let gemini = PopoverQuotaPair(pool: .gemini, quota: quota, now: now).desktopQuota
             let claude = PopoverQuotaPair(pool: .claudeGPT, quota: quota, now: now).desktopQuota
+            let agyTitle = data.activeAntigravityProfile?.effectiveTitle ?? "当前 CLI"
             antigravity = [
-                AntigravityWidgetAccount(id: AntigravityQuotaSnapshot.currentAccountID, name: "当前 CLI",
+                AntigravityWidgetAccount(id: AntigravityQuotaSnapshot.currentAccountID, name: agyTitle,
                                          providerIcon: nil, isCurrent: true,
                                          gemini5h: gemini.fiveHour, geminiWeekly: gemini.weekly,
                                          claude5h: claude.fiveHour, claudeWeekly: claude.weekly),
@@ -48,6 +49,7 @@ extension DesktopCardSnapshot {
                   preferredCodexID: apiActive ? data.subscription?.name : nil,
                   isAPIRouteActive: apiActive, monitoredRoute: monitor,
                   antigravityAccounts: antigravity,
+                  hasMultipleAntigravityProfiles: data.antigravityProfiles.count > 1 ? true : nil,
                   wakeSummaryText: "唤醒 " + wake.replacingOccurrences(of: "今日完成 ", with: ""))
     }
 }

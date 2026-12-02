@@ -355,6 +355,42 @@ private func checkProcessLifecycle() async throws {
     assert(mock.pids.count == 1, "Unsupported CLI must never receive /usage")
 }
 
+private func checkContextSwapGenerationIsolation() async throws {
+    let mock = try MockCLI()
+    defer { mock.remove() }
+    try mock.write("gate", to: "mode")
+    let cacheURL = mock.directory.appendingPathComponent("current.json")
+    let provider = GoogleAntigravityQuotaProvider(
+        executableURL: mock.executable,
+        cacheURL: cacheURL,
+        accountID: AntigravityQuotaSnapshot.currentAccountID,
+        profileID: "profile-a"
+    )
+    let inFlight = Task { await provider.refresh(force: true) }
+    _ = try await mock.waitForRead()
+
+    let swapped = await provider.replaceActiveContext(
+        accountID: AntigravityQuotaSnapshot.currentAccountID,
+        profileID: "profile-b",
+        cachedSnapshot: nil,
+        requestGuard: nil
+    )
+    assert(swapped.status == .idle && swapped.snapshot == nil && swapped.lastError == nil)
+
+    try mock.write("", to: "release")
+    _ = await inFlight.value
+    try await Task.sleep(for: .milliseconds(50))
+
+    let afterSwap = await provider.state()
+    assert(afterSwap.status == .idle && afterSwap.snapshot == nil && afterSwap.lastError == nil,
+           "Cancelled in-flight refresh from profile-a must not clobber profile-b")
+    assert(!FileManager.default.fileExists(atPath: cacheURL.path))
+
+    try mock.write("success", to: "mode")
+    let freshB = await provider.refresh(force: true)
+    assert(freshB.status == .success && freshB.snapshot?.profileID == "profile-b")
+}
+
 @main struct AntigravityQuotaChecks {
     static func main() async throws {
         try checkParser()
@@ -364,7 +400,8 @@ private func checkProcessLifecycle() async throws {
         try await checkDiskCacheDuringRefresh()
         print("Antigravity restart, private cache replacement, and timeout retention checks passed")
         try await checkProcessLifecycle()
-        print("Antigravity process, timeout, cancellation, and CLI discovery checks passed")
+        try await checkContextSwapGenerationIsolation()
+        print("Antigravity process, timeout, cancellation, generation isolation, and CLI discovery checks passed")
         try await checkRestrictionGuard()
         print("Antigravity restriction checks passed: classified 403, persistent block, account isolation, recovery, and lock")
         try await checkRateLimitCooldown()

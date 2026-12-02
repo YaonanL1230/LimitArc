@@ -64,7 +64,7 @@ struct ServiceDetailsView: View {
                 if choices.isEmpty { Spacer(minLength: 0) }
                 else {
                     PopoverQuickSwitch(choices: choices, onSelect: model.onAction)
-                        .disabled(!data.canSwitchCodex)
+                        .disabled(tile == .antigravity ? !data.canSwitchAntigravity : !data.canSwitchCodex)
                 }
             }
             .padding(.horizontal, PopoverLayout.margin)

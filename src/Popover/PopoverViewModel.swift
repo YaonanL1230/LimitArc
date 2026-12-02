@@ -52,6 +52,7 @@ enum PopoverAction {
     case refresh, quit, moreSettings, statistics, manageAccounts
     case selectConnection(String)
     case renameCodex(String), recoverAntigravity
+    case selectAntigravityAccount(String), renameAntigravity(String), enrollCurrentAntigravity
     case refreshAPIHistory
     case editSchedule, wakeRecords(PanelService), wakePeriod(PanelService, String)
     case toggleCodexWake(String, Bool)
@@ -228,6 +229,10 @@ struct PopoverData {
     var emerald = PopoverEmeraldStatus()
 
     var antigravityState: AntigravityQuotaState? = nil
+    var antigravityProfiles: [AntigravityProfileSummary] = []
+    var switchingAntigravityID: String? = nil
+    var canSwitchAntigravity = true
+    var canRenameAntigravity = true
     var antigravityAvailable = false
     var refreshingAntigravity = false
     var antigravityActionStatus: String? = nil
@@ -270,6 +275,10 @@ struct PopoverData {
 
     var activeCodexName: String? { snapshot.currentIsAPI == true ? nil : snapshot.currentName }
 
+    var activeAntigravityProfile: AntigravityProfileSummary? {
+        antigravityProfiles.first(where: \.isCurrent) ?? antigravityProfiles.first
+    }
+
     var codexCards: [AccountCard] { snapshot.cards }
 
     func codexTitle(_ account: AccountCard) -> String {
@@ -280,8 +289,20 @@ struct PopoverData {
 
     func quickSwitchChoices(for tile: PopoverTile) -> [PopoverSwitchChoice] {
         switch tile {
-        case .overview, .antigravity:
+        case .overview:
             return []
+        case .antigravity:
+            guard antigravityProfiles.count > 1 else { return [] }
+            return antigravityProfiles.map { profile in
+                PopoverSwitchChoice(
+                    id: "quick-agy-\(profile.id)",
+                    title: profile.effectiveTitle,
+                    help: profile.email ?? profile.effectiveTitle,
+                    current: profile.isCurrent,
+                    action: .selectAntigravityAccount(profile.id),
+                    helpContainsEmail: profile.email?.contains("@") == true
+                )
+            }
         case .codex:
             let selectedRoute = currentAPI?.name
             let subscriptions = codexCards.map { account in

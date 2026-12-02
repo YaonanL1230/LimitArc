@@ -74,16 +74,37 @@ struct PopoverAccountDetails: View {
     }
 
     private var antigravity: some View {
+        let profiles = data.antigravityProfiles
+        if profiles.isEmpty {
+            return AnyView(antigravityCurrentSessionCard(profile: nil, showCurrentBadge: false))
+        }
+        return AnyView(VStack(alignment: .leading, spacing: Self.accountSpacing) {
+            ForEach(profiles) { profile in
+                if profile.isCurrent {
+                    antigravityCurrentSessionCard(profile: profile, showCurrentBadge: profiles.count > 1)
+                } else {
+                    antigravityInactiveCard(profile: profile)
+                }
+            }
+        })
+    }
+
+    private func antigravityCurrentSessionCard(profile: AntigravityProfileSummary?, showCurrentBadge: Bool) -> some View {
         let state = data.antigravityState
         let presentation = AntigravityQuotaPresentation(state: state, isRefreshing: data.refreshingAntigravity)
         let issue = state?.lastError == nil ? nil : presentation.connectionStatus.help
         let identity = PopoverAccountIdentity(
-            title: "当前 CLI",
+            title: profile?.effectiveTitle ?? "当前 CLI",
+            email: profile?.email,
+            current: showCurrentBadge,
             google: true,
             issue: issue,
-            tier: presentation.subscriptionTierLabel
+            tier: presentation.subscriptionTierLabel,
+            switching: profile.map { data.switchingAntigravityID == $0.id } ?? false,
+            showsRename: profile != nil
         )
-        return accountFace(current: false, identifier: "antigravity-current-session", action: nil) {
+        let cardID = profile.map { "antigravity-account-\($0.id)" } ?? "antigravity-current-session"
+        let body = accountFace(current: showCurrentBadge, identifier: cardID, action: nil) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     identity
@@ -110,13 +131,68 @@ struct PopoverAccountDetails: View {
                 if let quota = state?.snapshot,
                    state?.status != .authenticationRequired,
                    state?.status != .cliUnavailable {
-                    poolSections(quota)
+                    poolSections(quota, profileID: profile?.id)
                 } else if state?.lastError != .providerRestricted {
                     note(data.antigravityActionStatus ?? presentation.emptyListMessage)
                 }
             }
         }
+        return Group {
+            if let profile {
+                body.modifier(PopoverAccountEditor(identity: identity, identifier: cardID, canRename: data.canRenameAntigravity) {
+                    model.onAction(.renameAntigravity(profile.id))
+                })
+            } else {
+                body
+            }
+        }
         .padding(.horizontal, -PopoverLayout.rowInset)
+    }
+
+    private func antigravityInactiveCard(profile: AntigravityProfileSummary) -> some View {
+        let cached = profile.lastQuotaSnapshot
+        let identity = PopoverAccountIdentity(
+            title: profile.effectiveTitle,
+            email: profile.email,
+            current: false,
+            google: true,
+            issue: nil,
+            tier: cached?.subscriptionTier.map {
+                $0.replacingOccurrences(of: "Google AI ", with: "", options: [.anchored, .caseInsensitive]).lowercased()
+            },
+            switching: data.switchingAntigravityID == profile.id
+        )
+        let cardID = "antigravity-account-\(profile.id)"
+        let switchAction: (() -> Void)? = data.canSwitchAntigravity
+            ? { model.onAction(.selectAntigravityAccount(profile.id)) }
+            : nil
+        return accountBlock(
+            identity,
+            identifier: cardID,
+            canSwitch: data.canSwitchAntigravity,
+            switchAccount: switchAction ?? {},
+            rename: .renameAntigravity(profile.id),
+            canRename: data.canRenameAntigravity
+        ) {
+            VStack(alignment: .leading, spacing: 6) {
+                accountHeader(identity) {
+                    if let cached {
+                        Text("缓存 · \(QuotaDisplayTime.compactTimestamp(cached.fetchedAt))")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+                if let cached {
+                    poolSummary(cached)
+                        .opacity(0.75)
+                } else {
+                    Text("切换后可查额度")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 
     private func smartSwitchBanner(_ recommendation: SmartSwitchRecommendation,
@@ -228,7 +304,7 @@ struct PopoverAccountDetails: View {
         .accessibilityIdentifier("popover-reset-cards-\(account.name)")
     }
 
-    private func poolSections(_ snapshot: AntigravityQuotaSnapshot?) -> some View {
+    private func poolSections(_ snapshot: AntigravityQuotaSnapshot?, profileID: String? = nil) -> some View {
         VStack(spacing: 4) {
             ForEach(AntigravityPool.allCases, id: \.self) { pool in
                 if pool != AntigravityPool.allCases.first {
@@ -239,7 +315,7 @@ struct PopoverAccountDetails: View {
                 }
 
                 let reading = PopoverQuotaPair(pool: pool, quota: snapshot, now: now)
-                let accountID = snapshot?.accountID ?? AntigravityQuotaSnapshot.currentAccountID
+                let accountID = snapshot?.profileID ?? profileID ?? snapshot?.accountID ?? AntigravityQuotaSnapshot.currentAccountID
                 HStack(alignment: .center, spacing: 8) {
                     PopoverBrandIcon(brand: .pool(pool), size: 14, fallback: "diamond")
                         .foregroundStyle(.secondary)
@@ -379,26 +455,89 @@ struct PopoverAccountDetails: View {
             overviewSection(.antigravity) {
                 let state = data.antigravityState
                 let presentation = AntigravityQuotaPresentation(state: state, isRefreshing: data.refreshingAntigravity)
-                if state?.lastError == .providerRestricted {
-                    overviewAccount(PopoverAccountIdentity(title: "当前 CLI", google: true,
-                                                           issue: presentation.connectionStatus.help,
-                                                           tier: presentation.subscriptionTierLabel),
-                                    identifier: "overview-antigravity-account-cli",
-                                    action: { model.select(.antigravity) }) {
-                        Text("自动请求已暂停")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.orange)
-                    }
-                } else if !agyUnavailable, let quota = state?.snapshot {
-                    overviewAccount(PopoverAccountIdentity(title: "当前 CLI", google: true,
-                                                           issue: state?.lastError == nil ? nil : presentation.connectionStatus.help,
-                                                           tier: presentation.subscriptionTierLabel),
-                                    identifier: "overview-antigravity-account-cli",
-                                    action: { model.select(.antigravity) }) {
-                        poolSummary(quota)
+                let profiles = data.antigravityProfiles
+                if profiles.count <= 1 {
+                    let single = profiles.first
+                    let title = single?.effectiveTitle ?? "当前 CLI"
+                    let rowID = single.map { "overview-antigravity-account-\($0.id)" } ?? "overview-antigravity-account-cli"
+                    if state?.lastError == .providerRestricted {
+                        overviewAccount(PopoverAccountIdentity(title: title, email: single?.email, google: true,
+                                                               issue: presentation.connectionStatus.help,
+                                                               tier: presentation.subscriptionTierLabel),
+                                        identifier: rowID,
+                                        action: { model.select(.antigravity) }) {
+                            Text("自动请求已暂停")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.orange)
+                        }
+                    } else if !agyUnavailable, let quota = state?.snapshot {
+                        overviewAccount(PopoverAccountIdentity(title: title, email: single?.email, google: true,
+                                                               issue: state?.lastError == nil ? nil : presentation.connectionStatus.help,
+                                                               tier: presentation.subscriptionTierLabel),
+                                        identifier: rowID,
+                                        action: { model.select(.antigravity) }) {
+                            poolSummary(quota)
+                        }
+                    } else if let single {
+                        overviewAccount(PopoverAccountIdentity(title: single.effectiveTitle, email: single.email, google: true,
+                                                               issue: presentation.emptyListMessage),
+                                        identifier: rowID,
+                                        action: { model.select(.antigravity) }) {
+                            Text("点击刷新")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        note(data.antigravityActionStatus ?? presentation.emptyListMessage)
                     }
                 } else {
-                    note(data.antigravityActionStatus ?? presentation.emptyListMessage)
+                    ForEach(profiles) { profile in
+                        let rowID = "overview-antigravity-account-\(profile.id)"
+                        if profile.isCurrent {
+                            let identity = PopoverAccountIdentity(
+                                title: profile.effectiveTitle,
+                                email: profile.email,
+                                current: true,
+                                google: true,
+                                issue: state?.lastError == nil ? nil : presentation.connectionStatus.help,
+                                tier: presentation.subscriptionTierLabel,
+                                switching: data.switchingAntigravityID == profile.id
+                            )
+                            overviewAccount(identity, identifier: rowID, action: { model.select(.antigravity) }) {
+                                if state?.lastError == .providerRestricted {
+                                    Text("自动请求已暂停").font(.system(size: 11)).foregroundStyle(.orange)
+                                } else if !agyUnavailable, let quota = state?.snapshot {
+                                    poolSummary(quota)
+                                } else {
+                                    Text(presentation.emptyListMessage).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                                }
+                            }
+                        } else {
+                            let cached = profile.lastQuotaSnapshot
+                            let identity = PopoverAccountIdentity(
+                                title: profile.effectiveTitle,
+                                email: profile.email,
+                                current: false,
+                                google: true,
+                                issue: cached.map { "缓存 · \(QuotaDisplayTime.compactTimestamp($0.fetchedAt))" } ?? "切换后可查额度",
+                                tier: nil,
+                                switching: data.switchingAntigravityID == profile.id
+                            )
+                            let switchAction: (() -> Void)? = data.canSwitchAntigravity
+                                ? { model.onAction(.selectAntigravityAccount(profile.id)) }
+                                : nil
+                            overviewAccount(identity, identifier: rowID, action: switchAction) {
+                                if let cached {
+                                    HStack(spacing: 4) {
+                                        poolSummary(cached).opacity(0.68)
+                                        Text("缓存").font(.system(size: 9.5)).foregroundStyle(.secondary)
+                                    }
+                                } else {
+                                    Text("切换后可查").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

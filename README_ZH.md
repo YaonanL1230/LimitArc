@@ -16,7 +16,7 @@
 
 ---
 
-LimitArc 是一款原生 SwiftUI / AppKit macOS 工具，用于管理**你自己的**个人与工作 ChatGPT / Codex 账号（最多 8 个隔离配置）、切换自定义 OpenAI Responses 兼容 API 路由，并通过官方 `agy` CLI 只读监控本地活跃的 Google Antigravity CLI 会话配额。
+LimitArc 是一款原生 SwiftUI / AppKit macOS 工具，用于管理**你自己的**个人与工作 ChatGPT / Codex 账号（最多 8 个隔离配置）、切换自定义 OpenAI Responses 兼容 API 路由，并管理个人/工作 Google Antigravity 账号（最多 8 个槽位），通过官方 `agy` CLI 仅查询当前已登录账号配额。
 
 > [!NOTE]
 > **适用范围说明：** LimitArc 面向单用户个人工作流的可视化与便捷切换，不用于多用户凭据共享、号池分发或自动批量轮换以绕过服务商速率限制。定时自动唤醒与 API 主动健康检测默认**关闭**，仅在用户显式开启后生效。
@@ -115,7 +115,7 @@ LimitArc 是一款原生 SwiftUI / AppKit macOS 工具，用于管理**你自己
 ## 核心特性
 
 - **Codex 多账号与 API 路由无感切换** — 在最多 8 个隔离个人/工作 ChatGPT 订阅及自定义 OpenAI Responses 兼容 API 间无缝切换，自动备份 `~/.codex/` 配置与登录态。
-- **双服务配额与重置余额一眼看清** — 同屏展示 Codex 5 小时 / 周配额、额度重置卡与本地 7 天统计，并只读同步 Antigravity **Gemini + Claude / GPT** 双池配额。
+- **双服务配额与多号自适应视图** — 同屏展示 Codex 5 小时 / 周配额、额度重置卡与本地 7 天统计，以及 Antigravity **Gemini + Claude / GPT** 双池配额；单号保持极简，2 个以上账号自动展开多号视图，且始终只查当前登录账号。
 - **菜单栏弹窗与双镜桌面悬浮球** — 菜单栏彩点即时反馈，支持悬停或点击展开 2+2 对称桌面卡片，提供消耗速率预测、低配额切换建议与官方状态页异常徽标。
 - **API 连通监测与断连统计仪表盘** — 默认基于本地 Codex 日志被动追踪所有 API 路由，也可按需开启定时主动探活与小时/星期/热力图统计。
 - **按需定时唤醒与防休眠保护** — 支持每日最多两个唤醒时段并自动提前 1 分钟同步系统唤醒，内置防重放账本与防休眠保护（完整协议与机制细节见 [docs/REFERENCE.md](docs/REFERENCE.md)）。
@@ -141,15 +141,15 @@ LimitArc 是一款原生 SwiftUI / AppKit macOS 工具，用于管理**你自己
 
 ## 隐私、安全与本地数据
 
-- **敏感数据全部留在本地**：隔离账号（`.local/accounts/`）、API 密钥（`.local/state/api-keys/`）、SQLite 历史、配额缓存与备份均存放在 `.gitignore` 忽略的 `.local/` 中，并以 `0700` 目录 / `0600` 文件权限原子写入。
-- **不侵入 Antigravity 凭据与桌面端数据**：**不会**读取、复制或镜像 Keychain OAuth 令牌，**不会**修改 Antigravity Desktop 数据库或配置文件，仅在正常用户环境下调用官方 `agy` CLI。
+- **敏感数据全部留在本地**：Codex 账号（`.local/accounts/`）、Antigravity 账号槽位（`.local/antigravity-accounts/`）、API 密钥（`.local/state/api-keys/`）、SQLite 历史、配额缓存与备份均存放在 `.gitignore` 忽略的 `.local/` 中，并以 `0700` 目录 / `0600` 文件权限原子写入。
+- **合规 Antigravity 边界（五条红线）**：**绝不**拿 OAuth Token 请求 `userinfo` / `daily-cloudcode-pa` 等接口，**绝不**伪造环境变量或沙盒拦截，**绝不**读写桌面端 `state.vscdb`，也**绝不**对未登录账号发请求或自动轮换。收录与切号仅通过系统 `/usr/bin/security -i` 私有 stdin 管道读写官方 `gemini:antigravity` 凭据并清理轻量认证缓存，网络流量 100% 来自原版 `agy` CLI 或桌面端自身。
 - **内置风控与熔断保护**：
   - **403 持久化熔断锁**：遇到服务商限制响应时立即停止自动轮询与定时唤醒，直到问题解除并由用户手动触发 **手动恢复检查**；
   - **429 自动 30 分钟冷却**：菜单栏应用与唤醒助手共享冷却期，避免在限流期间重复请求；
   - **定时唤醒随机抖动**：开启定时唤醒后自动施加有界随机延迟。
 - **联网与系统权限边界**：
-  - 后台配额轮询仅使用 `codex` app-server（30 秒）、`agy`（15 分钟，可设为仅手动刷新）及公开状态页摘要。
-  - 定时模型唤醒与 API 主动健康探测默认**关闭**，不会在未授权时消耗额度。
+  - Antigravity 配额默认**仅手动刷新（`⌘R`）**，可在菜单按需开启仅对当前登录账号生效的 15 分钟低频轮询；Codex 通过 `codex` app-server（30 秒）与公开状态页获取摘要。
+  - 定时模型唤醒（仅作用于当前已登录账号）与 API 主动健康探测默认**关闭**，不会在未授权时消耗额度。
   - `pmset` 唤醒同步仅在显式授权或已允许免密 `sudo -n` 时执行；本项目**不会安装 root 守护进程或免密 sudo 规则**。
 
 | 目录 / 文件 | Git 状态 | 用途 |
@@ -175,8 +175,8 @@ bash tests/run_all.sh
 
 ## 常见问题
 
-1. **为什么 Antigravity 只支持当前账号只读，不支持一键切号？**
-   为了遵守服务商条款与安全边界，LimitArc 不读取 macOS Keychain 中的 OAuth 令牌，也不修改 Antigravity Desktop 数据库或配置。你可以在官方 `agy` CLI（如 `/logout` 后重新登录）或桌面端切号，再按 `⌘R` 立即刷新。
+1. **为什么 Antigravity 默认仅手动刷新且只查当前登录账号，不做低额度自动切号？**
+   为了确保服务端行为与正常官方单号用户一致、避免触发风控，LimitArc 绝不直接拿 Token 请求 Google 接口、不修改 `state.vscdb`，也不在后台探测未登录账号或自动轮换。未登录账号卡片仅展示切走前最后一次缓存的额度；手动切号后按 `⌘R` 即可通过官方 `agy` 刷新新账号额度。
 2. **为什么推荐源码编译而不是直接下载 `.dmg`？**
    在没有付费 Apple 开发者公证的情况下，本地通过 Command Line Tools 编译可避免 Gatekeeper 拦截，同时直接将应用绑定到你本机的 Python 解释器与仓库路径。
 3. **后续会支持英文界面吗？**

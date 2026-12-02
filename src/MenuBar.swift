@@ -31,13 +31,20 @@ final class MenuApp: NSObject, NSApplicationDelegate {
     static let antigravityPollInterval: TimeInterval = 15 * 60
     let antigravityProvider: GoogleAntigravityQuotaProvider
     var agyActionStatus: String?
+    var agyFeedbackMessage: String?
     var updatingAgyWakeKey: String?
     var agyWakeFeedback: String?
     var agyActionBusy: Bool { agyActionStatus != nil }
     var agyGeneration = 0
     var agyManualRefreshPending = false
     var agyRefreshingAutomatically = false
-    var antigravityManualRefreshOnly: Bool { preferences.bool(forKey: "antigravityManualRefreshOnly") }
+    var antigravityManualRefreshOnly: Bool {
+        preferences.object(forKey: "antigravityManualRefreshOnly") as? Bool ?? true
+    }
+    let antigravityStore: AntigravityAccountStore?
+    var antigravityProfiles: [AntigravityProfileSummary] = []
+    var switchingAntigravityID: String? = nil
+    var agyEnrollTask: Task<Void, Never>? = nil
     var antigravityState: AntigravityQuotaState? {
         didSet { hasWidgetAntigravityData = true }
     }
@@ -137,6 +144,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
     }
 
     init(antigravityProvider: GoogleAntigravityQuotaProvider? = nil,
+         antigravityStore: AntigravityAccountStore? = nil,
          preferences: UserDefaults = .standard,
          apiHealthMonitor: APIHealthMonitor = APIHealthMonitor(),
          emeraldHealthMonitor: EmeraldHealthMonitor? = nil,
@@ -146,9 +154,20 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         self.menuVisibleFrame = menuVisibleFrame
         let projectRoot = Bundle.main.object(forInfoDictionaryKey: "ProjectRoot") as? String
         let rootURL = projectRoot.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let isUITesting = Bundle.main.object(forInfoDictionaryKey: "LimitArcUITesting") as? Bool == true
+        if let antigravityStore {
+            self.antigravityStore = antigravityStore
+        } else if let rootURL, !isUITesting {
+            self.antigravityStore = AntigravityAccountStore(rootURL: rootURL)
+        } else {
+            self.antigravityStore = nil
+        }
         let paceURL = rootURL?.appendingPathComponent(".local/state/quota-pace.json")
         paceCacheURL = paceURL
         if let paceURL { paceTracker = QuotaPaceTracker.load(from: paceURL) }
+        let summaries = self.antigravityStore?.summaries() ?? []
+        let activeProfile = self.antigravityStore?.activeProfile()
+        let guardKey = activeProfile?.id ?? AntigravityQuotaSnapshot.currentAccountID
         let provider: GoogleAntigravityQuotaProvider
         if let antigravityProvider {
             provider = antigravityProvider
@@ -156,15 +175,30 @@ final class MenuApp: NSObject, NSApplicationDelegate {
             let accountID = AntigravityQuotaSnapshot.currentAccountID
             let cacheURL = rootURL?.appendingPathComponent(".local/antigravity-quota")
                 .appendingPathComponent(antigravityHexFilename(for: accountID))
+            if let cacheURL,
+               summaries.count > 1,
+               activeProfile?.lastQuotaSnapshot == nil,
+               let diskData = try? Data(contentsOf: cacheURL),
+               let diskSnapshot = try? JSONDecoder().decode(AntigravityQuotaSnapshot.self, from: diskData),
+               diskSnapshot.profileID == nil,
+               summaries.contains(where: { !$0.isCurrent && $0.lastQuotaSnapshot?.hasEquivalentReading(to: diskSnapshot) == true }) {
+                try? FileManager.default.removeItem(at: cacheURL)
+            }
             let requestGuard = rootURL.map {
                 AntigravityRequestGuard(
                     directory: $0.appendingPathComponent(AntigravityRequestGuard.relativeDirectory, isDirectory: true),
-                    accountID: accountID
+                    accountID: guardKey
                 )
             }
-            provider = GoogleAntigravityQuotaProvider(cacheURL: cacheURL, accountID: accountID, requestGuard: requestGuard)
+            provider = GoogleAntigravityQuotaProvider(
+                cacheURL: cacheURL,
+                accountID: accountID,
+                profileID: activeProfile?.id,
+                requestGuard: requestGuard
+            )
         }
         self.antigravityProvider = provider
+        self.antigravityProfiles = summaries
         antigravityState = provider.initialState
         hasWidgetAntigravityData = provider.initialState.snapshot != nil
         self.preferences = preferences
@@ -252,8 +286,17 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         if paceTracker != before, let paceCacheURL { paceTracker.save(to: paceCacheURL) }
     }
 
+    func antigravityPaceAccountID(for snapshot: AntigravityQuotaSnapshot) -> String {
+        snapshot.profileID
+            ?? antigravityProfiles.first(where: \.isCurrent)?.id
+            ?? snapshot.accountID
+            ?? AntigravityQuotaSnapshot.currentAccountID
+    }
+
     func observeAntigravityPace(_ snapshot: AntigravityQuotaSnapshot?) {
-        guard let snapshot, let accountID = snapshot.accountID, !accountID.isEmpty else { return }
+        guard let snapshot else { return }
+        let accountID = antigravityPaceAccountID(for: snapshot)
+        guard !accountID.isEmpty else { return }
         let before = paceTracker
         let observedAt = snapshot.fetchedAt.timeIntervalSince1970
         for pool in AntigravityPool.allCases {
@@ -294,7 +337,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
             }
         }
         if let snap = antigravityState?.snapshot {
-            let accountID = snap.accountID ?? AntigravityQuotaSnapshot.currentAccountID
+            let accountID = antigravityPaceAccountID(for: snap)
             for pool in AntigravityPool.allCases {
                 guard let group = pool.group(in: snap) else { continue }
                 for window in ["5h", "weekly"] {
@@ -394,6 +437,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
             }
         }
         providerStatusMonitor.start()
+        syncAntigravityProfilesOnLaunch()
         render()
         pollQuotas()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
@@ -501,6 +545,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         pollTimer?.invalidate()
         antigravityPollTimer?.invalidate()
         antigravityRefreshTask?.cancel()
+        agyEnrollTask?.cancel()
         apiHealthMonitor.stop()
         statisticsDayTimer?.invalidate()
         emeraldHealthMonitor.stop()
@@ -571,9 +616,13 @@ final class MenuApp: NSObject, NSApplicationDelegate {
                                                week: emeraldWeek, automatic: emeraldHealthMonitor.enabled)
         }
         data.antigravityState = antigravityState
+        data.antigravityProfiles = antigravityProfiles
+        data.switchingAntigravityID = switchingAntigravityID
+        data.canSwitchAntigravity = !agyActionBusy && switchingAntigravityID == nil && antigravityRefreshTask == nil
+        data.canRenameAntigravity = data.canSwitchAntigravity
         data.antigravityAvailable = true
         data.refreshingAntigravity = antigravityReading || antigravityState?.status == .loading
-        data.antigravityActionStatus = agyActionStatus
+        data.antigravityActionStatus = agyActionStatus ?? agyFeedbackMessage
         data.savingSchedule = updatingSchedule
         data.updatingCodexWake = updatingAccountName
         data.updatingAntigravityWake = updatingAgyWakeKey
@@ -634,6 +683,12 @@ final class MenuApp: NSObject, NSApplicationDelegate {
             switchAccount(name)
         case .renameCodex(let name):
             renameChatGPTAccount(name)
+        case .selectAntigravityAccount(let id):
+            switchAntigravityAccount(id)
+        case .renameAntigravity(let id):
+            renameAntigravityAccount(id)
+        case .enrollCurrentAntigravity:
+            enrollCurrentAntigravity()
         case .recoverAntigravity:
             recoverAntigravityQuota()
         case .refreshAPIHistory:
@@ -966,11 +1021,11 @@ final class MenuApp: NSObject, NSApplicationDelegate {
 
         menu.addItem(withTitle: "面板外观", action: nil, keyEquivalent: "").submenu = buildPanelAppearanceMenu()
         menu.addItem(withTitle: "桌面卡片", action: nil, keyEquivalent: "").submenu = desktopCard.settingsMenu()
-        let manualQuota = menu.addItem(withTitle: "Antigravity 仅手动刷新（关闭后台轮询）",
-                                       action: #selector(toggleAntigravityManualRefreshOnly), keyEquivalent: "")
-        manualQuota.target = self
-        manualQuota.state = antigravityManualRefreshOnly ? .on : .off
-        manualQuota.toolTip = "额度仅在按 ⌘R、点立即刷新或手动恢复检查时查询。定时唤醒由独立设置控制。"
+        let autoPoll = menu.addItem(withTitle: "Antigravity 后台轮询（每 15 分钟）",
+                                    action: #selector(toggleAntigravityManualRefreshOnly), keyEquivalent: "")
+        autoPoll.target = self
+        autoPoll.state = antigravityManualRefreshOnly ? .off : .on
+        autoPoll.toolTip = "默认关闭（仅在按 ⌘R 或点刷新时查询）。开启后每 15 分钟低频刷新当前已登录账号额度。"
         menu.addItem(withTitle: "通知提醒", action: nil, keyEquivalent: "").submenu = buildNotificationMenu()
 
         let login = menu.addItem(withTitle: "登录时启动", action: #selector(toggleLoginMenu), keyEquivalent: "")
@@ -1134,9 +1189,10 @@ final class MenuApp: NSObject, NSApplicationDelegate {
 
     func observeAntigravityNotifications(_ snapshot: AntigravityQuotaSnapshot?) {
         guard let snapshot else { return }
-        let accountID = snapshot.accountID ?? AntigravityQuotaSnapshot.currentAccountID
+        let activeProfile = antigravityProfiles.first(where: \.isCurrent)
+        let accountID = activeProfile?.id ?? snapshot.accountID ?? AntigravityQuotaSnapshot.currentAccountID
         let now = Date()
-        let label = "当前 CLI"
+        let label = activeProfile?.effectiveTitle ?? "当前 CLI"
         var inputs: [QuotaAlertInput] = []
         for pool in AntigravityPool.allCases {
             guard let group = pool.group(in: snapshot) else { continue }

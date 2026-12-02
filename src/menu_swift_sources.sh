@@ -27,6 +27,7 @@ MENU_SWIFT_SOURCES=(
     "$ROOT/src/EmeraldStatisticsWindow.swift"
     "$ROOT/src/AccountManagerWindow.swift"
     "$ROOT/src/GoogleAntigravityQuotaProvider.swift"
+    "$ROOT/src/AntigravityAccountStore.swift"
     "$ROOT/src/AntigravityQuotaPresentation.swift"
     "${WIDGET_SHARED_SOURCES[@]}"
     "$ROOT/src/Widget/DesktopCardAppIntegration.swift"
