@@ -14,6 +14,7 @@ import datetime as dt
 import time
 
 import wake
+from app_version import VERSION
 from runtime import locked, resolve_run_folder, stop_group
 
 TTL = 20
@@ -155,7 +156,7 @@ def app_server(cfg, account, timeout=TIMEOUT):
                     if len(buffer) > 4 * 1024 * 1024:
                         raise ValueError('额度服务响应过大。')
             send({'id': 1, 'method': 'initialize', 'params': {'clientInfo': {
-                'name': 'limitarc', 'title': 'LimitArc', 'version': '1.1.0'}}})
+                'name': 'limitarc', 'title': 'LimitArc', 'version': VERSION}}})
             receive(1)
             send({'method': 'initialized'})
             request_id = 1

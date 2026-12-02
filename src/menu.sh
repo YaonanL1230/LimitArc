@@ -86,9 +86,12 @@ if [[ "$AUTHORITY" =~ ^(Apple\ Development|Developer\ ID\ Application): ]] && [[
 else
     echo '已跳过 WidgetKit 扩展。可在 Xcode 用免费 Apple ID 创建 Apple Development 证书后重新安装。' >&2
 fi
-python3 - "$APP" "$ROOT" "$ICON_FILE" "$BUNDLE_ID" "$WIDGET" "$WIDGET_ID" "$APP_GROUP" "$BUILD" <<'PY'
+python3 -B - "$APP" "$ROOT" "$ICON_FILE" "$BUNDLE_ID" "$WIDGET" "$WIDGET_ID" "$APP_GROUP" "$BUILD" <<'PY'
 import pathlib, plistlib, sys
 app, root, icon_file, app_id, widget, widget_id, group, build = sys.argv[1:]
+sys.path.insert(0, str(pathlib.Path(root) / 'src'))
+from app_version import BUILD_NUMBER, VERSION
+
 bundle = pathlib.Path(app)
 brand = 'LimitArc'
 info = dict(CFBundleExecutable='LimitArc', CFBundleIdentifier=app_id,
@@ -96,7 +99,7 @@ info = dict(CFBundleExecutable='LimitArc', CFBundleIdentifier=app_id,
             CFBundlePackageType='APPL',
             CFBundleIconFile=icon_file, LSUIElement=True,
             CFBundleURLTypes=[dict(CFBundleURLName=app_id, CFBundleTypeRole='Viewer', CFBundleURLSchemes=['limitarc'])],
-            ProjectRoot=root, PythonPath=sys.executable, CFBundleVersion='2', CFBundleShortVersionString='1.1.0')
+            ProjectRoot=root, PythonPath=sys.executable, CFBundleVersion=BUILD_NUMBER, CFBundleShortVersionString=VERSION)
 if group:
     info['LimitArcAppGroup'] = group
     extension = dict(CFBundleExecutable='LimitArcWidget', CFBundleIdentifier=widget_id, CFBundleName='LimitArcWidget',

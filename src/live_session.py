@@ -9,6 +9,7 @@ import struct
 import time
 
 import codex_routing
+from app_version import VERSION
 
 
 def socket_path(home=None):
@@ -42,7 +43,7 @@ class Client:
                 (key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
             if lines[0] != 'HTTP/1.1 101 Switching Protocols' or fields.get('sec-websocket-accept') != expected:
                 raise ValueError('Codex 连接握手失败。')
-            self.call('initialize', {'clientInfo': {'name': 'limitarc', 'version': '1.2.0'},
+            self.call('initialize', {'clientInfo': {'name': 'limitarc', 'version': VERSION},
                                      'capabilities': {'experimentalApi': True}})
             self.send({'method': 'initialized'})
         except Exception:

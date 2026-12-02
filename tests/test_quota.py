@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / 'src'))
 import quota
+from app_version import VERSION
 
 
 def limits():
@@ -130,7 +131,7 @@ class QuotaTests(unittest.TestCase):
         script.write_text('''import json,sys
 requests=[]
 for line in sys.stdin:
-    r=json.loads(line); requests.append(r['method'])
+    r=json.loads(line); requests.append(r)
     if r['method']=='initialize':
         print(json.dumps({'id':r['id'],'result':{}}),flush=True)
     elif r['method']=='account/rateLimits/read':
@@ -142,7 +143,9 @@ for line in sys.stdin:
                 quota.wake, 'auth_environment', return_value=(os.environ.copy(), [str(script)])):
             rows = quota.fetch({}, self.accounts[0], timeout=2)
         self.assertEqual(rows[0]['remainingPercent'], 88)
-        self.assertEqual(json.loads(trace.read_text()), ['initialize', 'initialized', 'account/rateLimits/read'])
+        requests = json.loads(trace.read_text())
+        self.assertEqual([r['method'] for r in requests], ['initialize', 'initialized', 'account/rateLimits/read'])
+        self.assertEqual(requests[0]['params']['clientInfo']['version'], VERSION)
 
     def test_timeout_terminates_server(self):
         script = self.root/'slow.py'; pidfile = self.root/'pid'

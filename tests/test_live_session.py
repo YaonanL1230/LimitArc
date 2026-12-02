@@ -10,6 +10,7 @@ sys.path.append(str(Path(__file__).resolve().parents[1] / 'src'))
 import live_session
 import session_bridge
 import test_menu_backend
+from app_version import VERSION
 
 
 class TransportTests(unittest.TestCase):
@@ -31,6 +32,20 @@ class TransportTests(unittest.TestCase):
         else:
             header = bytes([flag, 126]) + struct.pack('!H', len(data))
         self.server_socket.sendall(header + data)
+
+    def test_initialize_reports_app_version(self):
+        # The nonce and acceptance value are the handshake example in RFC 6455.
+        response = (b'HTTP/1.1 101 Switching Protocols\r\n'
+                    b'Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n')
+        with patch.object(socket, 'socket') as transport, \
+                patch.object(live_session.os, 'urandom', side_effect=[b'the sample nonce', b'mask']), \
+                patch.object(live_session.Client, 'call') as call:
+            transport.return_value.recv.side_effect = (bytes([b]) for b in response)
+            with live_session.Client():
+                pass
+        method, params = call.call_args.args
+        self.assertEqual(method, 'initialize')
+        self.assertEqual(params['clientInfo']['version'], VERSION)
 
     def test_reads_loaded_thread_metadata_until_an_active_task_is_found(self):
         self.client.call = Mock(side_effect=[
