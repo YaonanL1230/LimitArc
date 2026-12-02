@@ -148,7 +148,7 @@ struct AntigravityRequestGuard: Sendable {
 
     // This file holds the cross-process mutex and the persistent flag. Its size
     // is zero until refused. We can set the flag on the already open descriptor.
-    func perform<T>(recovery: Bool = false, isolation: isolated (any Actor)? = #isolation,
+    func perform<T: Sendable>(recovery: Bool = false, isolation: isolated (any Actor)? = #isolation,
                     requestError: (T) -> AntigravityQuotaError? = { _ in nil },
                     _ operation: () async throws -> T) async throws -> T {
         if !recovery, try isRestricted() { throw AntigravityQuotaError.providerRestricted }

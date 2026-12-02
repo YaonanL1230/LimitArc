@@ -25,7 +25,7 @@ enum AntigravityWakePool: String, Sendable {
     }
 }
 
-struct AntigravityWakeSample: Encodable {
+struct AntigravityWakeSample: Encodable, Sendable {
     let sampledAt: Date
     let fiveHourRemaining: Double
     let weeklyRemaining: Double
@@ -51,7 +51,7 @@ struct AntigravityWakeSample: Encodable {
     }
 }
 
-struct AntigravityWakeResult: Encodable {
+struct AntigravityWakeResult: Encodable, Sendable {
     let status: String
     var reason: String? = nil
     var attempted = false
