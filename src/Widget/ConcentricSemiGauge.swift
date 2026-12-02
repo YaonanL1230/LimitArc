@@ -1,3 +1,4 @@
+import CoreGraphics
 import SwiftUI
 
 enum QuotaRingStyle {
@@ -33,7 +34,7 @@ enum ConcentricSemiGaugeSize {
     var outerRadius: CGFloat { centerY - stroke / 2 }
     var innerRadius: CGFloat { outerRadius - stroke - 2.5 }
     var hollowDiameter: CGFloat { (innerRadius - stroke / 2) * 2 }
-    var height: CGFloat { centerY + outerRadius * sin(5 * .pi / 180) + stroke / 2 }
+    var height: CGFloat { centerY + outerRadius * CoreGraphics.sin(5 * CGFloat.pi / 180) + stroke / 2 }
 }
 
 struct ConcentricSemiGauge<Center: View>: View {

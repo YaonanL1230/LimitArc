@@ -1,3 +1,4 @@
+import CoreGraphics
 import SwiftUI
 
 struct SpectaclesOrbShape: Shape {
@@ -10,10 +11,12 @@ struct SpectaclesOrbShape: Shape {
         let radius = height / 2
         let topWaist = CGPoint(x: width / 2, y: 8.5)
         let bottomWaist = CGPoint(x: width / 2, y: height - 4.5)
+        let tangent50 = CoreGraphics.tan(50 * CGFloat.pi / 180)
+        let tangent60 = CoreGraphics.tan(60 * CGFloat.pi / 180)
 
         func point(on center: CGPoint, at degrees: Double) -> CGPoint {
-            let angle = degrees * .pi / 180
-            return CGPoint(x: center.x + radius * cos(angle), y: center.y + radius * sin(angle))
+            let angle = CGFloat(degrees) * CGFloat.pi / 180
+            return CGPoint(x: center.x + radius * CoreGraphics.cos(angle), y: center.y + radius * CoreGraphics.sin(angle))
         }
 
         // Each shoulder meets its circular lobe at a tangent.
@@ -23,15 +26,15 @@ struct SpectaclesOrbShape: Shape {
         let lowerLeft = point(on: left, at: 60)
         var outline = Path()
         outline.move(to: upperLeft)
-        outline.addCurve(to: topWaist, control1: CGPoint(x: upperLeft.x + 4, y: upperLeft.y + 4 / tan(50 * .pi / 180)),
+        outline.addCurve(to: topWaist, control1: CGPoint(x: upperLeft.x + 4, y: upperLeft.y + 4 / tangent50),
                          control2: CGPoint(x: topWaist.x - 4, y: topWaist.y))
         outline.addCurve(to: upperRight, control1: CGPoint(x: topWaist.x + 4, y: topWaist.y),
-                         control2: CGPoint(x: upperRight.x - 4, y: upperRight.y + 4 / tan(50 * .pi / 180)))
+                         control2: CGPoint(x: upperRight.x - 4, y: upperRight.y + 4 / tangent50))
         outline.addArc(center: right, radius: radius, startAngle: .degrees(-130), endAngle: .degrees(120), clockwise: false)
-        outline.addCurve(to: bottomWaist, control1: CGPoint(x: lowerRight.x - 2.5, y: lowerRight.y - 2.5 / tan(60 * .pi / 180)),
+        outline.addCurve(to: bottomWaist, control1: CGPoint(x: lowerRight.x - 2.5, y: lowerRight.y - 2.5 / tangent60),
                          control2: CGPoint(x: bottomWaist.x + 5, y: bottomWaist.y))
         outline.addCurve(to: lowerLeft, control1: CGPoint(x: bottomWaist.x - 5, y: bottomWaist.y),
-                         control2: CGPoint(x: lowerLeft.x + 2.5, y: lowerLeft.y - 2.5 / tan(60 * .pi / 180)))
+                         control2: CGPoint(x: lowerLeft.x + 2.5, y: lowerLeft.y - 2.5 / tangent60))
         outline.addArc(center: left, radius: radius, startAngle: .degrees(60), endAngle: .degrees(310), clockwise: false)
         outline.closeSubpath()
         return outline.applying(CGAffineTransform(a: rect.width / width, b: 0, c: 0, d: rect.height / height,
