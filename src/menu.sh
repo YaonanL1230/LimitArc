@@ -96,7 +96,7 @@ info = dict(CFBundleExecutable='LimitArc', CFBundleIdentifier=app_id,
             CFBundlePackageType='APPL',
             CFBundleIconFile=icon_file, LSUIElement=True,
             CFBundleURLTypes=[dict(CFBundleURLName=app_id, CFBundleTypeRole='Viewer', CFBundleURLSchemes=['limitarc'])],
-            ProjectRoot=root, PythonPath=sys.executable, CFBundleVersion='1', CFBundleShortVersionString='1.0')
+            ProjectRoot=root, PythonPath=sys.executable, CFBundleVersion='2', CFBundleShortVersionString='1.1.0')
 if group:
     info['LimitArcAppGroup'] = group
     extension = dict(CFBundleExecutable='LimitArcWidget', CFBundleIdentifier=widget_id, CFBundleName='LimitArcWidget',
