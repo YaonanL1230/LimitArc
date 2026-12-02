@@ -120,7 +120,7 @@ func checkEmeraldHistory() throws {
     let checkNow = Date(timeIntervalSince1970: t0 + 3000)
     assert(migrated.weekCount("r", at: checkNow, zone: cst) == 6)
     let legacyReport = migrated.report("r", at: checkNow, weeks: 1, zone: cst)!
-    let day = (Calendar(identifier: .iso8601).component(.weekday, from: checkNow) + 5) % 7
+    let day = 2 // Wednesday in America/Chicago; UTC is already Thursday.
     assert(legacyReport.cells[day * 24 + 22].count == 5 && legacyReport.cells[day * 24 + 22].successCount == 3)
     assert(legacyReport.cells[day * 24 + 23].count == 1 && legacyReport.cells[day * 24 + 23].successCount == 0)
 
