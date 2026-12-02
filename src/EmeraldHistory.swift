@@ -109,13 +109,13 @@ final class EmeraldHistory {
                         inOutage = false
                         pending = nil
                     }
-                    let transport = outcome == "timeout" || outcome == "connection"
+                    let transport = ["timeout", "connection", "dns", "tls", "stream", "gatewayTimeout", "upstreamError"].contains(outcome)
                     if outcome == "completed" {
                         pending = nil
                         inOutage = false
                     } else if transport {
                         if inOutage {
-                            if source != "confirmation" { inserts.append((route, atUTC, outcome)) }
+                            if source == "automatic" { inserts.append((route, atUTC, outcome)) }
                         } else if source == "confirmation", let first = pending {
                             inserts.append((route, first.0, first.1))
                             inOutage = true

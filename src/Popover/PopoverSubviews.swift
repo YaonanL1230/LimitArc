@@ -49,6 +49,7 @@ struct PopoverSubviews: View {
                 }
                 .disabled(data.updatingCodexWake != nil)
             }
+            codexWakeModelControls
 
             if data.antigravityAvailable {
                 section("Antigravity").padding(.top, 6)
@@ -76,7 +77,19 @@ struct PopoverSubviews: View {
                         }
                         .padding(.leading, 16)
                         .disabled(!canChangeAntigravityWake)
+                        if savedModel != nil {
+                            antigravityPoolModelControl(pool, currentID: currentID)
+                                .padding(.leading, 28)
+                        }
                     }
+                    PopoverMenuRow(data.refreshingAntigravityWakeModels ? "刷新模型中…" : "刷新 Antigravity 模型列表",
+                                   trailing: data.snapshot.agyWake?.modelsUpdatedAt != nil ? "已缓存" : nil,
+                                   busy: data.refreshingAntigravityWakeModels,
+                                   identifier: "agy-wake-refresh-models") {
+                        model.onAction(.refreshAntigravityWakeModels)
+                    }
+                    .padding(.leading, 16)
+                    .disabled(data.refreshingAntigravityWakeModels || !canChangeAntigravityWake)
                 }
             }
         }
@@ -84,6 +97,91 @@ struct PopoverSubviews: View {
 
     private var canChangeAntigravityWake: Bool {
         data.updatingAntigravityWake == nil && data.antigravityActionStatus == nil
+    }
+
+    private var codexWakeModelControls: some View {
+        VStack(spacing: 4) {
+            let recommendedModel = data.snapshot.recommendedCodexWakeModel ?? data.snapshot.effectiveCodexWakeModel
+            let autoModelTitle = recommendedModel.map { "自动最轻（推荐 · \($0)）" } ?? "自动最轻（推荐）"
+            wakeModelMenu("唤醒模型", value: data.codexWakeModelLabel, busy: data.updatingCodexWakeModel,
+                          help: "默认自动选择最轻量的可见模型，也可以按需固定指定模型", identifier: "codex-wake-model") {
+                Button(autoModelTitle) {
+                    model.onAction(.setCodexWakeModel(nil, data.snapshot.codexWakeReasoningEffort))
+                }
+                if !data.codexWakeModelOptions.isEmpty {
+                    Divider()
+                    ForEach(data.codexWakeModelOptions) { option in
+                        Button(option.label) {
+                            model.onAction(.setCodexWakeModel(option.slug, data.snapshot.codexWakeReasoningEffort))
+                        }
+                    }
+                }
+            }
+            .disabled(data.updatingCodexWakeModel)
+
+            let lowestEffort = data.codexWakeAvailableEfforts.first ?? "low"
+            wakeModelMenu("推理强度", value: data.codexWakeEffortLabel, busy: data.updatingCodexWakeModel,
+                          help: "默认使用最低推理强度以加快定时唤醒并减少消耗", identifier: "codex-wake-effort") {
+                Button("最低（推荐 · \(lowestEffort)）") {
+                    model.onAction(.setCodexWakeModel(data.snapshot.codexWakeModel, nil))
+                }
+                Divider()
+                ForEach(data.codexWakeAvailableEfforts, id: \.self) { effort in
+                    Button(effort) {
+                        model.onAction(.setCodexWakeModel(data.snapshot.codexWakeModel, effort))
+                    }
+                }
+            }
+            .disabled(data.updatingCodexWakeModel)
+        }
+    }
+
+    private func antigravityPoolModelControl(_ pool: AntigravityPool, currentID: String) -> some View {
+        let modelKey = "\(currentID):\(pool.wakeKey):model"
+        let busy = data.updatingAntigravityWake == modelKey || data.refreshingAntigravityWakeModels
+        let recommended = data.recommendedAntigravityWakeModel(for: pool)
+        let options = data.antigravityWakeModelOptions(for: pool)
+        return wakeModelMenu("唤醒模型", value: data.antigravityWakeModelLabel(for: pool), busy: busy,
+                             help: "默认使用该模型池最轻量模型，也可指定特定模型", identifier: "agy-wake-model-\(pool.wakeKey)") {
+            Button("自动最轻（推荐 · \(recommended)）") {
+                model.onAction(.setAntigravityWakeModel(pool, nil))
+            }
+            Divider()
+            if options.isEmpty {
+                Button("立即拉取模型列表…") {
+                    model.onAction(.refreshAntigravityWakeModels)
+                }
+            } else {
+                ForEach(options) { option in
+                    Button(option.slug) {
+                        model.onAction(.setAntigravityWakeModel(pool, option.slug))
+                    }
+                }
+            }
+        }
+        .disabled(busy || !canChangeAntigravityWake)
+    }
+
+    private func wakeModelMenu<Content: View>(_ title: String, value: String, busy: Bool, help: String,
+                                            identifier: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Menu {
+                content()
+            } label: {
+                Text(busy ? "保存中…" : value)
+                    .font(.system(size: 11))
+                    .lineLimit(1)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityIdentifier(identifier)
+        }
+        .frame(minHeight: 24)
+        .help(help)
     }
 
     private func periods(for service: PanelService) -> some View {

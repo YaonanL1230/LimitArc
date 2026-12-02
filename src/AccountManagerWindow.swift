@@ -56,6 +56,9 @@ final class AccountManagerModel: ObservableObject {
     @Published var apiItems: [APIItem] = []
     @Published var monitoredRouteID = ""
     @Published var monitoredRouteAutomaticChecks = false
+    @Published var monitoredProbeModel = ""
+    @Published var monitoredProbeEffort = ""
+    @Published var monitoredProbeModelOptions: [APIProbeModelOption] = []
     @Published var agyAvailable = false
     @Published var antigravityStoreEnabled = false
     @Published var canAddAntigravity = false
@@ -89,6 +92,8 @@ final class AccountManagerModel: ObservableObject {
     var onRemoveAPI: ((String) -> Void)?
     var onSelectMonitoredRoute: ((String) -> Void)?
     var onSetMonitoredRouteAutomaticChecks: ((Bool) -> Void)?
+    var onSetMonitoredProbeConfig: ((String, String) -> Void)?
+    var onPromptCustomProbeModel: (() -> Void)?
 
     var onOpenMainPanel: (() -> Void)?
 }
@@ -383,8 +388,9 @@ struct AccountManagerView: View {
                             get: { model.monitoredRouteAutomaticChecks },
                             set: { model.onSetMonitoredRouteAutomaticChecks?($0) }
                         ))
-                        .help("使用该连接在 CC Switch 中配置的模型发送生成请求，可能消耗额度。")
+                        .help("使用选定的检测模型（未指定时跟随默认模型）发送最小生成请求，可能消耗额度。")
                         .accessibilityIdentifier("account-manager-monitor-auto-checks")
+                        probeConfigControls
                     }
                 }
                 .disabled(model.isBusy)
@@ -462,6 +468,60 @@ struct AccountManagerView: View {
                     .background(cardBackground(isCurrent: item.isCurrent))
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var probeConfigControls: some View {
+        let modelIDs = model.monitoredProbeModelOptions.map(\.id)
+        let extraModel = (!model.monitoredProbeModel.isEmpty && !modelIDs.contains(model.monitoredProbeModel))
+            ? model.monitoredProbeModel : nil
+        let selectedLevels = model.monitoredProbeModelOptions.first { $0.id == model.monitoredProbeModel }?.reasoningLevels ?? []
+        let baseEfforts = selectedLevels.isEmpty ? ["none", "minimal", "low", "medium", "high"] : selectedLevels
+        let effortOptions = (!model.monitoredProbeEffort.isEmpty && !baseEfforts.contains(model.monitoredProbeEffort))
+            ? baseEfforts + [model.monitoredProbeEffort] : baseEfforts
+
+        HStack(spacing: 8) {
+            Picker("检测模型", selection: Binding(
+                get: { model.monitoredProbeModel },
+                set: { newModel in
+                    let levels = model.monitoredProbeModelOptions.first { $0.id == newModel }?.reasoningLevels ?? []
+                    let nextEffort = (levels.isEmpty || model.monitoredProbeEffort.isEmpty || levels.contains(model.monitoredProbeEffort))
+                        ? model.monitoredProbeEffort : ""
+                    model.onSetMonitoredProbeConfig?(newModel, nextEffort)
+                }
+            )) {
+                Text("跟随默认模型").tag("")
+                ForEach(model.monitoredProbeModelOptions) { option in
+                    Text(option.id).tag(option.id)
+                }
+                if let extraModel {
+                    Text(extraModel).tag(extraModel)
+                }
+            }
+            .pickerStyle(.menu)
+            .accessibilityIdentifier("account-manager-probe-model")
+
+            Button("自定义…") {
+                model.onPromptCustomProbeModel?()
+            }
+            .controlSize(.small)
+            .help("手动输入用于该连接健康检测的模型名称")
+
+            Picker("推理档位", selection: Binding(
+                get: { model.monitoredProbeEffort },
+                set: { newEffort in
+                    model.onSetMonitoredProbeConfig?(model.monitoredProbeModel, newEffort)
+                }
+            )) {
+                Text("自动最低").tag("")
+                ForEach(effortOptions, id: \.self) { effort in
+                    Text(effort).tag(effort)
+                }
+            }
+            .pickerStyle(.menu)
+            .frame(maxWidth: 165)
+            .accessibilityIdentifier("account-manager-probe-effort")
         }
     }
 

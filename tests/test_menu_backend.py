@@ -716,3 +716,112 @@ class AccountRemovalAndMultiAccountTests(unittest.TestCase):
                 self.assertEqual([c['name'] for c in snap['apiConnections']], [c2['name']])
                 self.assertFalse(artifact.exists())
                 self.assertIsNone(menu.api_connections.find(root, c1['name']))
+
+    def test_api_probe_config_dispatch_saves_and_clears(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'config').mkdir()
+            defaults = Path(__file__).resolve().parents[1] / 'config/defaults.json'
+            (root / 'config/defaults.json').write_bytes(defaults.read_bytes())
+            (root / 'config/local.json').write_text(json.dumps({'accounts': []}))
+            with patch.object(menu.wake, 'ROOT', root):
+                conn = menu.api_connections.add(root, 'https://api1.example/v1', 'sk-one', 'API 1')
+                parser = menu.build_parser()
+                args = parser.parse_args([
+                    'api-probe-config', '--account', conn['name'],
+                    '--probe-model=gpt-6.1-terra', '--probe-effort=low',
+                ])
+                saved = json.loads(menu.dispatch_action(args))
+                self.assertEqual(saved['probeModel'], 'gpt-6.1-terra')
+                self.assertEqual(saved['probeReasoningEffort'], 'low')
+
+                clear_args = parser.parse_args([
+                    'api-probe-config', '--account', conn['name'],
+                    '--probe-model=', '--probe-effort=',
+                ])
+                cleared = json.loads(menu.dispatch_action(clear_args))
+                self.assertNotIn('probeModel', cleared)
+                self.assertNotIn('probeReasoningEffort', cleared)
+
+    def test_wake_model_dispatch_and_status_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'config').mkdir()
+            defaults = Path(__file__).resolve().parents[1] / 'config/defaults.json'
+            (root / 'config/defaults.json').write_bytes(defaults.read_bytes())
+            home = root / '.local/accounts/acct-a'
+            home.mkdir(parents=True)
+            (home / 'models_cache.json').write_text(json.dumps({
+                'models': [
+                    {
+                        'slug': 'gpt-6.2-sol',
+                        'display_name': 'gpt-6.2-sol',
+                        'description': 'Primary model',
+                        'visibility': 'list',
+                        'priority': 1,
+                        'supported_reasoning_levels': [{'effort': 'low'}, {'effort': 'medium'}, {'effort': 'high'}],
+                    },
+                    {
+                        'slug': 'gpt-6-luna',
+                        'display_name': 'gpt-6-luna',
+                        'description': 'Fast and affordable model for easier tasks.',
+                        'visibility': 'list',
+                        'priority': 8,
+                        'supported_reasoning_levels': [{'effort': 'low'}, {'effort': 'medium'}],
+                    },
+                ]
+            }))
+            (root / 'config/local.json').write_text(json.dumps({
+                'target_timezone': 'Asia/Shanghai',
+                'target_time': '06:00',
+                'target_times': ['06:00', '11:30'],
+                'accounts': [{'name': 'acct-a', 'codex_home': str(home), 'enabled': True}],
+            }))
+            agy_sample = (
+                'Fetching available models...\n'
+                'gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n'
+                'claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n'
+            )
+            with patch.object(menu.wake, 'ROOT', root), \
+                    patch.object(menu.subprocess, 'run', return_value=Mock(returncode=1)), \
+                    patch.object(menu.power_schedule, 'sync', return_value={'synced': True}), \
+                    patch.object(menu.login_startup, 'configured', return_value=False), \
+                    patch.object(menu.quota, 'snapshot', return_value={}), \
+                    patch.object(menu, 'identity', return_value='user@example.com'), \
+                    patch.object(menu, 'account_info', return_value={'plan': 'plus'}), \
+                    patch.object(menu, 'current_account', return_value={}), \
+                    patch.object(menu, 'authorized_accounts', return_value=[]):
+                snap = menu.status()
+                self.assertEqual(snap['effectiveCodexWakeModel'], 'gpt-6-luna')
+                self.assertEqual(snap['effectiveCodexWakeReasoningEffort'], 'low')
+                self.assertIsNone(snap['codexWakeModel'])
+                self.assertEqual([m['slug'] for m in snap['codexWakeModels']], ['gpt-6.2-sol', 'gpt-6-luna'])
+
+                parser = menu.build_parser()
+                updated = json.loads(menu.dispatch_action(parser.parse_args([
+                    'codex-wake-model', '--model=gpt-6.2-sol', '--effort=high',
+                ])))
+                self.assertEqual(updated['codexWakeModel'], 'gpt-6.2-sol')
+                self.assertEqual(updated['effectiveCodexWakeReasoningEffort'], 'high')
+
+                preview = menu.wake_action_preview()
+                self.assertIn('gpt-6.2-sol', preview['details'])
+                self.assertIn('high', preview['details'])
+
+                cleared = json.loads(menu.dispatch_action(parser.parse_args([
+                    'codex-wake-model', '--model=', '--effort=',
+                ])))
+                self.assertIsNone(cleared['codexWakeModel'])
+                self.assertEqual(cleared['effectiveCodexWakeModel'], 'gpt-6-luna')
+                self.assertEqual(cleared['effectiveCodexWakeReasoningEffort'], 'low')
+
+                with patch.object(menu.agy_wake, '_resolve_agy_binary', return_value='/usr/local/bin/agy'), \
+                        patch.object(menu.agy_wake.subprocess, 'run', return_value=Mock(returncode=0, stdout=agy_sample, stderr='')):
+                    models_snap = json.loads(menu.dispatch_action(parser.parse_args(['agy-wake-models'])))
+                    self.assertEqual(models_snap['recommendedModels']['gemini'], 'gemini-4-hydrogen-low')
+                    self.assertEqual(models_snap['recommendedModels']['claude_gpt'], 'claude-sonnet-5-5-low')
+
+                agy_wake_snap = json.loads(menu.dispatch_action(parser.parse_args([
+                    'agy-wake-model', '--pool=gemini', '--model=gemini-4-hydrogen-low',
+                ])))
+                self.assertEqual(agy_wake_snap['configuredModels'], {'gemini': 'gemini-4-hydrogen-low'})

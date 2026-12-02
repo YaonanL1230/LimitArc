@@ -70,7 +70,11 @@ import Foundation
         now += 600
         monitor.poll()
         assert(reads.count == 7 && monitor.snapshot(for: "emerald").phase == .unverified)
-        assert(monitor.snapshot(for: "emerald").observation?.latest.resultLabel == "请求失败")
+        assert(monitor.snapshot(for: "emerald").observation?.latest.resultLabel == "连接失败")
+        assert(event(.upstreamError, status: 500, at: 1004).resultLabel == "上游异常 (HTTP 500)")
+        assert(event(.gatewayTimeout, status: 504, at: 1004).resultLabel == "网关超时 (HTTP 504)")
+        assert(event(.stream, status: nil, at: 1004).resultLabel == "流中断")
+        assert(event(.limited, status: 429, at: 1004).resultLabel == "请求限流 (HTTP 429)")
 
         monitor.poll(force: true)
         monitor.updateConnections(["other"])
@@ -106,29 +110,149 @@ import Foundation
         emerald.poll()
         assert(probes.count == 2)
         probes[1].1(.init(outcome: .timeout, httpStatus: nil))
-        assert(emerald.snapshot().phase == .failed)
-        now += 300
+        assert(emerald.snapshot().phase == .detecting && emerald.snapshot().isConfirming)
+        now += 8
         emerald.poll()
         assert(probes.count == 3)
-        probes[2].1(.init(outcome: .completed, httpStatus: 200))
-        assert(emerald.snapshot().phase == .verified)
-        emerald.setEnabled(false)
-        now += 600
+        probes[2].1(.init(outcome: .timeout, httpStatus: nil))
+        assert(emerald.snapshot().phase == .failed && emerald.snapshot().outageStartedAt != nil)
+        now += 300
         emerald.poll()
-        assert(probes.count == 3 && emerald.snapshot().phase == .verified)
-        emerald.checkNow()
         assert(probes.count == 4)
-        emerald.setEnabled(true)
-        assert(probes.count == 4 && emerald.snapshot().phase == .detecting)
         probes[3].1(.init(outcome: .completed, httpStatus: 200))
+        assert(emerald.snapshot().phase == .verified && emerald.snapshot().outageStartedAt == nil)
+        emerald.setEnabled(false)
+        now += 599
+        emerald.poll()
+        assert(probes.count == 4 && emerald.snapshot().phase == .verified)
+        now += 1
+        emerald.poll()
+        assert(probes.count == 4 && emerald.snapshot().phase == .unverified)
+        emerald.checkNow()
+        assert(probes.count == 5)
+        emerald.setEnabled(true)
+        assert(probes.count == 5 && emerald.snapshot().phase == .detecting)
+        probes[4].1(.init(outcome: .completed, httpStatus: 200))
         emerald.setEnabled(false)
         let restarted = EmeraldHealthMonitor(preferences: preferences, now: { now })
         defer { restarted.stop() }
         restarted.start { probes.append(($0, $1)) }
         restarted.updateTarget(target)
         restarted.checkNow()
-        assert(!restarted.enabled && probes.count == 4 && !restarted.snapshot().canCheck)
+        assert(!restarted.enabled && probes.count == 5 && !restarted.snapshot().canCheck)
         assert(restarted.snapshot().phase == .verified)
-        print("Emerald scheduling checks passed: five-minute cadence, single flight, cooldown, recovery, settings, and restart.")
+
+        // Sleep and wake invalidate stale active results immediately.
+        restarted.willSleep()
+        assert(restarted.snapshot().phase == .unverified)
+        restarted.didWake()
+        assert(restarted.snapshot().phase == .unverified)
+
+        // Verify active + passive signal fusion.
+        let baseTime = now.timeIntervalSince1970
+        let activeVerified = APIHealthSnapshot(
+            phase: .verified,
+            observation: APIResponseObservation(latest: event(.completed, status: 200, at: baseTime), lastFailure: nil, activity: nil),
+            checkedAt: now, canCheck: true, source: .active, isManualResult: false
+        )
+        let newerPassiveFailure = APIHealthSnapshot(
+            phase: .failed,
+            observation: APIResponseObservation(latest: event(.stream, status: nil, at: baseTime + 5),
+                                                lastFailure: event(.stream, status: nil, at: baseTime + 5), activity: nil),
+            checkedAt: now, canCheck: false, source: .passive
+        )
+        let fusedFail = APIHealthFusion.combine(active: activeVerified, passive: newerPassiveFailure, now: now.addingTimeInterval(10))
+        assert(fusedFail.phase == .failed && fusedFail.source == .passive && fusedFail.canCheck)
+
+        let recentPassiveFailure = APIHealthSnapshot(
+            phase: .failed,
+            observation: APIResponseObservation(latest: event(.stream, status: nil, at: baseTime - 30),
+                                                lastFailure: event(.stream, status: nil, at: baseTime - 30), activity: nil),
+            checkedAt: now, canCheck: false, source: .passive
+        )
+        let fusedGrace = APIHealthFusion.combine(active: activeVerified, passive: recentPassiveFailure, now: now.addingTimeInterval(10))
+        assert(fusedGrace.phase == .failed && fusedGrace.source == .passive && fusedGrace.note != nil)
+
+        var manualVerified = activeVerified
+        manualVerified.isManualResult = true
+        let fusedManual = APIHealthFusion.combine(active: manualVerified, passive: recentPassiveFailure, now: now.addingTimeInterval(10))
+        assert(fusedManual.phase == .verified && fusedManual.source == .active && fusedManual.note != nil)
+
+        let retryingPassive = APIHealthSnapshot(
+            phase: .detecting,
+            observation: APIResponseObservation(latest: event(.stream, status: nil, at: baseTime + 5),
+                                                lastFailure: event(.stream, status: nil, at: baseTime + 5),
+                                                activity: event(.retrying, status: nil, at: baseTime + 5)),
+            checkedAt: now, canCheck: false, source: .passive
+        )
+        let fusedRetry = APIHealthFusion.combine(active: activeVerified, passive: retryingPassive, now: now.addingTimeInterval(10))
+        assert(fusedRetry.phase == .detecting && fusedRetry.source == .passive)
+
+        let streamingPassive = APIHealthSnapshot(
+            phase: .detecting,
+            observation: APIResponseObservation(latest: event(.responded, status: 200, at: baseTime + 5),
+                                                lastFailure: nil,
+                                                activity: event(.streaming, status: nil, at: baseTime + 5)),
+            checkedAt: now, canCheck: false, source: .passive
+        )
+        let fusedStreaming = APIHealthFusion.combine(active: activeVerified, passive: streamingPassive, now: now.addingTimeInterval(10))
+        assert(fusedStreaming.phase == .verified && fusedStreaming.source == .active)
+
+        let activeFailed = APIHealthSnapshot(
+            phase: .failed,
+            observation: APIResponseObservation(latest: event(.timeout, status: nil, at: baseTime), lastFailure: nil, activity: nil),
+            checkedAt: now, canCheck: true, source: .active
+        )
+        let newerPassiveCompleted = APIHealthSnapshot(
+            phase: .verified,
+            observation: APIResponseObservation(latest: event(.completed, status: 200, at: baseTime + 10), lastFailure: nil, activity: nil),
+            checkedAt: now, canCheck: false, source: .passive
+        )
+        let fusedRecovered = APIHealthFusion.combine(active: activeFailed, passive: newerPassiveCompleted, now: now.addingTimeInterval(15))
+        assert(fusedRecovered.phase == .verified && fusedRecovered.source == .passive && fusedRecovered.note != nil)
+
+        // Verify reactive probe triggering from passive failures and suppression after light probe passes.
+        let reactiveSuite = "LimitArcReactiveTests." + UUID().uuidString
+        let reactivePrefs = UserDefaults(suiteName: reactiveSuite)!
+        defer { reactivePrefs.removePersistentDomain(forName: reactiveSuite) }
+        var reactiveProbes: [(String, (EmeraldHealthMonitor.Result) -> Void)] = []
+        let reactive = EmeraldHealthMonitor(preferences: reactivePrefs, now: { now })
+        defer { reactive.stop() }
+        reactive.start { reactiveProbes.append(($0, $1)) }
+        reactive.updateTarget(target)
+        reactive.observePassive(newerPassiveFailure)
+        assert(reactiveProbes.isEmpty, "Disabled monitor must not trigger reactive probes")
+        reactive.setEnabled(true)
+        assert(reactiveProbes.count == 1)
+        reactiveProbes[0].1(.init(outcome: .completed, httpStatus: 200))
+        now += 30
+        let failAt30 = APIHealthSnapshot(
+            phase: .failed,
+            observation: APIResponseObservation(latest: event(.stream, status: nil, at: now.timeIntervalSince1970 - 1),
+                                                lastFailure: event(.stream, status: nil, at: now.timeIntervalSince1970 - 1), activity: nil),
+            checkedAt: now, canCheck: false, source: .passive
+        )
+        reactive.observePassive(failAt30)
+        assert(reactiveProbes.count == 1, "Cooldown blocks immediate reactive probe")
+        now += 35
+        let failAt65 = APIHealthSnapshot(
+            phase: .failed,
+            observation: APIResponseObservation(latest: event(.stream, status: nil, at: now.timeIntervalSince1970 - 1),
+                                                lastFailure: event(.stream, status: nil, at: now.timeIntervalSince1970 - 1), activity: nil),
+            checkedAt: now, canCheck: false, source: .passive
+        )
+        reactive.observePassive(failAt65)
+        assert(reactiveProbes.count == 2, "Past cooldown reactive probe runs on newer passive failure")
+        reactiveProbes[1].1(.init(outcome: .completed, httpStatus: 200))
+        now += 70
+        let failAt135 = APIHealthSnapshot(
+            phase: .failed,
+            observation: APIResponseObservation(latest: event(.stream, status: nil, at: now.timeIntervalSince1970 - 1),
+                                                lastFailure: event(.stream, status: nil, at: now.timeIntervalSince1970 - 1), activity: nil),
+            checkedAt: now, canCheck: false, source: .passive
+        )
+        reactive.observePassive(failAt135)
+        assert(reactiveProbes.count == 2, "Passing reactive light probe suppresses repeat reactive probes for interval")
+        print("Emerald scheduling checks passed: five-minute cadence, single flight, cooldown, recovery, settings, restart, fusion, and reactive rechecks.")
     }
 }

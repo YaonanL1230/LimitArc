@@ -221,7 +221,7 @@ private final class MenuTestClock: @unchecked Sendable {
     assert(menu.buildSettingsMenu().item(withTitle: autoPollTitle)?.state == .on)
     quotaClock.advance(35)
     menu.pollAntigravityQuota()
-    try await waitForMenu { (try? String(contentsOf: callsFile, encoding: .utf8)) == "usage\nusage\n" }
+    try await waitForMenu { menu.antigravityRefreshTask == nil && (try? String(contentsOf: callsFile, encoding: .utf8)) == "usage\nusage\n" }
     menu.toggleAntigravityManualRefreshOnly()
     assert(menu.antigravityManualRefreshOnly)
 

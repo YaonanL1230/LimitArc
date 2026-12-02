@@ -363,5 +363,116 @@ class WakeTests(unittest.TestCase):
                     self.assertAlmostEqual(delay, 10.0)
                     sleep.assert_called_once_with(10.0)
 
+    def test_wake_model_cache_selection_and_config_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'config').mkdir()
+            (root / 'config/defaults.json').write_text((wake.ROOT / 'config/defaults.json').read_text())
+            home = root / 'codex-home'
+            home.mkdir()
+            (home / 'models_cache.json').write_text(json.dumps({
+                'models': [
+                    {
+                        'slug': 'gpt-6.2-sol',
+                        'display_name': 'gpt-6.2-sol',
+                        'description': 'Fast, go-to model for coding and everyday work',
+                        'visibility': 'list',
+                        'priority': 1,
+                        'default_reasoning_level': 'medium',
+                        'supported_reasoning_levels': [{'effort': 'medium'}, {'effort': 'high'}, {'effort': 'ultra'}],
+                    },
+                    {
+                        'slug': 'gpt-6-luna',
+                        'display_name': 'gpt-6-luna',
+                        'description': 'Fast and affordable model for easier tasks.',
+                        'visibility': 'list',
+                        'priority': 8,
+                        'default_reasoning_level': 'medium',
+                        'supported_reasoning_levels': [{'effort': 'low'}, {'effort': 'medium'}, {'effort': 'high'}],
+                    },
+                    {
+                        'slug': 'gpt-5.6-luna',
+                        'display_name': 'gpt-5.6-luna',
+                        'description': 'Legacy fast model for simpler tasks.',
+                        'visibility': 'list',
+                        'priority': 20,
+                        'default_reasoning_level': 'medium',
+                        'supported_reasoning_levels': [{'effort': 'low'}, {'effort': 'medium'}],
+                    },
+                ]
+            }))
+            acct = {'name': 'acct-a', 'codex_home': str(home)}
+            with patch.object(wake, 'ROOT', root):
+                (root / 'config/local.json').write_text(json.dumps({'accounts': [{'name': 'acct-a', 'codex_home': str(home)}]}))
+                cfg = wake.config()
+                self.assertEqual(wake.resolve_wake_model(cfg, acct), ('gpt-6-luna', 'low'))
+
+                (root / 'config/local.json').write_text(json.dumps({
+                    'accounts': [{'name': 'acct-a', 'codex_home': str(home)}],
+                    'codex_wake_model': 'gpt-6.2-sol',
+                    'codex_wake_reasoning_effort': 'ultra',
+                }))
+                cfg = wake.config()
+                self.assertEqual(wake.resolve_wake_model(cfg, acct), ('gpt-6.2-sol', 'ultra'))
+
+                # Explicit effort unsupported by selected model falls back to lowest supported effort.
+                (root / 'config/local.json').write_text(json.dumps({
+                    'accounts': [{'name': 'acct-a', 'codex_home': str(home)}],
+                    'codex_wake_model': 'gpt-6.2-sol',
+                    'codex_wake_reasoning_effort': 'low',
+                }))
+                cfg = wake.config()
+                self.assertEqual(wake.resolve_wake_model(cfg, acct), ('gpt-6.2-sol', 'medium'))
+
+                (root / 'config/local.json').write_text(json.dumps({'codex_wake_reasoning_effort': 'bogus'}))
+                with self.assertRaises(ValueError):
+                    wake.config()
+
+    def test_run_account_passes_wake_model_flags_and_writes_result_summary(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            state = root / '.local/state'
+            state.mkdir(parents=True)
+            home = root / 'codex-home'
+            home.mkdir()
+            (home / 'models_cache.json').write_text(json.dumps({
+                'models': [
+                    {
+                        'slug': 'gpt-6-luna',
+                        'description': 'Fast model',
+                        'visibility': 'list',
+                        'priority': 8,
+                        'supported_reasoning_levels': [{'effort': 'low'}, {'effort': 'medium'}],
+                    }
+                ]
+            }))
+            captured = []
+
+            def fake(command, env, cwd, log, timeout):
+                captured.append(list(command))
+                if 'exec' in command:
+                    log.write(b'{"type":"turn.completed"}\n')
+                return 0
+
+            cfg = {'total_timeout_seconds': 120, 'timeout_seconds': 60, 'network_wait_seconds': 10, 'network_url': 'https://example.invalid'}
+            account = {'name': 'a', 'codex_home': str(home)}
+            with patch.object(wake, 'ROOT', root), patch.object(wake.subprocess, 'Popen'), patch.object(
+                wake, 'binary', return_value='/fake'
+            ), patch.object(wake, 'execute', side_effect=fake), patch.object(wake, 'network_ready', return_value=True):
+                self.assertEqual(wake.run_locked(cfg, [account], state, 'slot-model'), 0)
+
+            exec_cmds = [c for c in captured if 'exec' in c]
+            self.assertEqual(len(exec_cmds), 1)
+            self.assertIn('--model', exec_cmds[0])
+            self.assertEqual(exec_cmds[0][exec_cmds[0].index('--model') + 1], 'gpt-6-luna')
+            self.assertIn('model_reasoning_effort="low"', exec_cmds[0])
+
+            results = list((root / 'work/runs').glob('**/result.json'))
+            self.assertEqual(len(results), 1)
+            summary = json.loads(results[0].read_text())
+            self.assertEqual(summary['wake_model'], 'gpt-6-luna')
+            self.assertEqual(summary['wake_reasoning_effort'], 'low')
+
+
 if __name__ == '__main__':
     unittest.main()

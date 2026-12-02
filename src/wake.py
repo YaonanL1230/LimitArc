@@ -28,6 +28,11 @@ from runtime import (
 ROOT = Path(__file__).resolve().parent.parent
 PROMPT = 'Reply with exactly: OK. Do not use tools.'
 MAX_ACCOUNTS = 8
+VALID_WAKE_REASONING_EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
+_EFFORT_ORDER = {level: index for index, level in enumerate(VALID_WAKE_REASONING_EFFORTS)}
+_LIGHTWEIGHT_SLUGS = ('luna', 'mini', 'nano', 'flash', 'spark', 'lite', 'haiku', 'small')
+_LIGHTWEIGHT_DESCS = ('affordable', 'easier tasks', 'simpler tasks', 'lightweight', 'light-weight')
+_BALANCED_DESCS = ('efficient', 'balanced')
 
 
 def config():
@@ -38,7 +43,7 @@ def config():
         extra = json.loads(local.read_text())
         if not isinstance(extra, dict):
             raise ValueError('config/local.json must contain a JSON object')
-        unknown = extra.keys() - (value.keys() | {'codex_bin', 'schedule', 'wake_lead_minutes', 'target_times', 'target_time', 'disabled_target_times', 'expected_emails'})
+        unknown = extra.keys() - (value.keys() | {'codex_bin', 'schedule', 'wake_lead_minutes', 'target_times', 'target_time', 'disabled_target_times', 'expected_emails', 'codex_wake_model', 'codex_wake_reasoning_effort'})
         if unknown:
             raise ValueError(f'Unknown configuration keys: {sorted(unknown)}')
         value.update(extra)
@@ -101,6 +106,19 @@ def config():
             if account['codex_home'] in homes:
                 raise ValueError('Accounts must use different codex_home directories')
             homes.add(account['codex_home'])
+    raw_wake_model = value.get('codex_wake_model')
+    if raw_wake_model is not None:
+        if not isinstance(raw_wake_model, str):
+            raise ValueError('codex_wake_model must be a string')
+        value['codex_wake_model'] = raw_wake_model.strip() or None
+    raw_wake_effort = value.get('codex_wake_reasoning_effort')
+    if raw_wake_effort is not None:
+        if not isinstance(raw_wake_effort, str):
+            raise ValueError('codex_wake_reasoning_effort must be a string')
+        cleaned_effort = raw_wake_effort.strip().lower()
+        if cleaned_effort and cleaned_effort not in VALID_WAKE_REASONING_EFFORTS:
+            raise ValueError(f'Invalid codex_wake_reasoning_effort: {raw_wake_effort!r}')
+        value['codex_wake_reasoning_effort'] = cleaned_effort or None
     return value
 
 
@@ -355,6 +373,7 @@ def run_locked(cfg, accounts, state, slot, *, refresh_observations=False, jitter
             if quota_before.get('error'):
                 quota_before = {}
             quota_started_at = time.time()
+            wake_model, wake_effort = resolve_wake_model(cfg, account)
             try:
                 result, code, attempts = run_account(cfg, account, folder, deadline)
             except Cancelled:
@@ -366,7 +385,8 @@ def run_locked(cfg, accounts, state, slot, *, refresh_observations=False, jitter
                 quota_finished_at = time.time()
                 ledger.finish(account['name'], slot, result, code, attempts)
                 summary = dict(account=account['name'], occurrence=slot, status=result,
-                               exit_code=code, attempts=attempts, finished=stamp(), quota_timer_verified=False)
+                               exit_code=code, attempts=attempts, finished=stamp(), quota_timer_verified=False,
+                               wake_model=wake_model, wake_reasoning_effort=wake_effort)
                 summary['quota_before'] = {key: quota_before.get(key) for key in ('windows', 'updatedAt', 'fingerprint')}
                 summary['quota_started_at'] = quota_started_at
                 summary['quota_finished_at'] = quota_finished_at
@@ -389,6 +409,136 @@ def run_locked(cfg, accounts, state, slot, *, refresh_observations=False, jitter
         _stop_keeper(keeper)
 
 
+def _parse_supported_efforts(entry):
+    raw = entry.get('supported_reasoning_levels')
+    efforts = []
+    if isinstance(raw, list):
+        for item in raw:
+            effort = item.get('effort') if isinstance(item, dict) else item
+            if isinstance(effort, str):
+                cleaned = effort.strip().lower()
+                if cleaned and cleaned not in efforts:
+                    efforts.append(cleaned)
+    if not efforts:
+        default_effort = str(entry.get('default_reasoning_level') or '').strip().lower()
+        if default_effort:
+            efforts.append(default_effort)
+    return efforts
+
+
+def _read_codex_models_cache(cache_path):
+    try:
+        payload = json.loads(cache_path.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError):
+        return []
+    raw_models = payload.get('models') if isinstance(payload, dict) else None
+    if not isinstance(raw_models, list):
+        return []
+    visible = []
+    fallback = []
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        slug = str(item.get('slug') or '').strip()
+        if not slug:
+            continue
+        entry = {
+            'slug': slug,
+            'displayName': str(item.get('display_name') or slug).strip(),
+            'description': str(item.get('description') or '').strip(),
+            'priority': item.get('priority') if isinstance(item.get('priority'), (int, float)) else 0,
+            'efforts': _parse_supported_efforts(item),
+            'defaultEffort': str(item.get('default_reasoning_level') or '').strip().lower() or None,
+        }
+        fallback.append(entry)
+        if item.get('visibility', 'list') == 'list':
+            visible.append(entry)
+    return visible or fallback
+
+
+def available_codex_models(codex_home=None, cfg=None):
+    candidates = []
+    if codex_home:
+        home_path = Path(codex_home).expanduser()
+        if not home_path.is_absolute():
+            home_path = ROOT / home_path
+        candidates.append(home_path / 'models_cache.json')
+    if isinstance(cfg, dict):
+        for account in cfg.get('accounts') or ():
+            home = account.get('codex_home') if isinstance(account, dict) else None
+            if home:
+                path = Path(home).expanduser()
+                if not path.is_absolute():
+                    path = ROOT / path
+                candidates.append(path / 'models_cache.json')
+    candidates.append(Path.home() / '.codex/models_cache.json')
+    seen = set()
+    for path in candidates:
+        resolved = str(path)
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        models = _read_codex_models_cache(path)
+        if models:
+            return models
+    return []
+
+
+def lowest_reasoning_effort(model_entry=None):
+    efforts = (model_entry or {}).get('efforts') or []
+    valid = [e for e in efforts if e in _EFFORT_ORDER]
+    if valid:
+        return min(valid, key=lambda e: _EFFORT_ORDER[e])
+    return 'low'
+
+
+def lightest_codex_model(models):
+    if not models:
+        return None
+    def rank(item):
+        slug = item.get('slug', '').lower()
+        desc = item.get('description', '').lower()
+        tokens = set(re.split(r'[-_.\s]+', slug))
+        if (tokens & set(_LIGHTWEIGHT_SLUGS)) or any(hint in desc for hint in _LIGHTWEIGHT_DESCS):
+            tier = 0
+        elif 'terra' in tokens or any(hint in desc for hint in _BALANCED_DESCS):
+            tier = 1
+        else:
+            tier = 2
+        is_legacy = 1 if ('legacy' in desc or 'previous generation' in desc) else 0
+        raw_priority = item.get('priority')
+        priority = raw_priority if isinstance(raw_priority, (int, float)) else 999
+        return (tier, is_legacy, priority, models.index(item))
+    return min(models, key=rank)
+
+
+def resolve_wake_model(cfg, account=None):
+    cfg = cfg if isinstance(cfg, dict) else {}
+    codex_home = account.get('codex_home') if isinstance(account, dict) else None
+    models = available_codex_models(codex_home=codex_home, cfg=cfg)
+    by_slug = {item['slug']: item for item in models}
+    explicit_model = (cfg.get('codex_wake_model') or '').strip() or None
+    explicit_effort = (cfg.get('codex_wake_reasoning_effort') or '').strip().lower() or None
+
+    if explicit_model:
+        entry = by_slug.get(explicit_model)
+        chosen_model = explicit_model
+    else:
+        entry = lightest_codex_model(models)
+        chosen_model = entry['slug'] if entry else None
+
+    if explicit_effort:
+        if entry and entry.get('efforts') and explicit_effort not in entry['efforts']:
+            chosen_effort = lowest_reasoning_effort(entry)
+        else:
+            chosen_effort = explicit_effort
+    elif entry:
+        chosen_effort = lowest_reasoning_effort(entry)
+    else:
+        chosen_effort = 'low'
+    return chosen_model, chosen_effort
+
+
 def run_account(cfg, account, folder, deadline):
     exe = binary(cfg)
     env, flags = auth_environment(account)
@@ -399,13 +549,19 @@ def run_account(cfg, account, folder, deadline):
         return 'auth_failed', code, 0
     if not network_ready(cfg['network_url'], env, folder, cfg['network_wait_seconds'], deadline):
         return 'network_failed', 69, 0
+    wake_model, wake_effort = resolve_wake_model(cfg, account)
+    exec_flags = list(flags)
+    if wake_model:
+        exec_flags.extend(['--model', wake_model])
+    if wake_effort:
+        exec_flags.extend(['-c', f'model_reasoning_effort="{wake_effort}"'])
     for attempt in (1, 2):
         if time.monotonic() >= deadline:
             return 'deadline_exceeded', 124, attempt - 1
         path = folder / f'attempt-{attempt}.jsonl'
         with tempfile.TemporaryDirectory(prefix='request-', dir=folder) as cwd, path.open('wb') as log:
             code = execute([exe, 'exec', '--ignore-user-config', '--skip-git-repo-check',
-                            '--ephemeral', '--sandbox', 'read-only', '--json', *flags, PROMPT],
+                            '--ephemeral', '--sandbox', 'read-only', '--json', *exec_flags, PROMPT],
                            env, cwd, log, min(cfg['timeout_seconds'], deadline - time.monotonic()))
         result, retry = event_result(path, code)
         if not retry or attempt == 2:

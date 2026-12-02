@@ -281,3 +281,58 @@ class ResponsesHealthTests(unittest.TestCase):
                 second = health.read_cached_incremental(root, [self.endpoint], database=self.db, now=2001)
                 self.assertEqual(parser.call_count, 0)
                 self.assertEqual(second['saved']['lastResult']['outcome'], 'completed')
+
+    def test_transport_unknown_surfaces_immediately_while_in_progress_and_recovers_or_ignores_interrupt(self):
+        self.request(200, 1800, turn=self.OTHER_TURN)
+        self.terminal('completed', 1810, turn=self.OTHER_TURN)
+        baseline = self.incremental()
+        self.assertEqual(baseline['observations']['saved']['lastResult']['outcome'], 'completed')
+
+        # Request failed with is_timeout=false is_connect=false while turn is inProgress
+        self.transport_error(1900, 'false is_connect=false')
+        self.terminal('inProgress', None)
+        obs = self.read()
+        self.assertEqual(obs['latest']['outcome'], 'stream')
+        self.assertEqual(obs['lastFailure']['outcome'], 'stream')
+        inc = self.incremental(baseline)
+        self.assertEqual(inc['observations']['saved']['latest']['outcome'], 'stream')
+        self.assertEqual(inc['observations']['saved']['lastResult']['outcome'], 'stream')
+        self.assertEqual(inc['observations']['saved']['lastFailure']['outcome'], 'stream')
+
+        # If a subsequent retry succeeds and completes, failure clears
+        self.request(200, 1910)
+        self.terminal('completed', 1920)
+        recovered = self.incremental(inc)
+        self.assertEqual(recovered['observations']['saved']['latest']['outcome'], 'completed')
+        self.assertEqual(recovered['observations']['saved']['lastResult']['outcome'], 'completed')
+        self.assertIsNone(recovered['observations']['saved']['lastFailure'])
+
+        # If the turn is interrupted, transportUnknown does not blame the gateway
+        interrupted_turn = '30a00000-0000-0000-0000-000000000000'
+        self.transport_error(1930, 'false is_connect=false', turn=interrupted_turn)
+        self.terminal('interrupted', 1935, turn=interrupted_turn)
+        after_interrupt = self.incremental(recovered)
+        self.assertEqual(after_interrupt['observations']['saved']['latest']['outcome'], 'completed')
+        self.assertIsNone(after_interrupt['observations']['saved']['lastFailure'])
+
+    def test_turn_status_recognizes_connection_5xx_504_and_bad_request_errors(self):
+        cases = [
+            (1800, '11a00000-0000-0000-0000-000000000000',
+             {'message': 'Connection failed', 'codexErrorInfo': {'httpConnectionFailed': {'httpStatusCode': None}}},
+             'connection'),
+            (1820, '22a00000-0000-0000-0000-000000000000',
+             {'message': 'unexpected status 503 Service Unavailable'},
+             'upstreamError'),
+            (1840, '33a00000-0000-0000-0000-000000000000',
+             {'message': 'unexpected status 504 Gateway Timeout'},
+             'gatewayTimeout'),
+            (1860, '44a00000-0000-0000-0000-000000000000',
+             {'message': 'litellm.BadRequestError: Invalid JSON data'},
+             'incompatible'),
+        ]
+        for ts, turn, err, expected in cases:
+            self.transport_error(ts, 'false is_connect=false', turn=turn)
+            self.terminal('failed', ts + 5, turn=turn, error=err)
+            obs = self.read()
+            self.assertEqual(obs['latest']['outcome'], expected)
+            self.assertEqual(self.incremental()['observations']['saved']['lastResult']['outcome'], expected)

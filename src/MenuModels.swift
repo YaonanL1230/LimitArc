@@ -35,12 +35,20 @@ struct AccountCard: Decodable {
     var hasOAuthIdentity: Bool { email.contains("@") || plan?.isEmpty == false }
 }
 
+struct APIProbeModelOption: Decodable, Equatable, Identifiable {
+    let id: String
+    var reasoningLevels: [String] = []
+}
+
 struct APIConnection: Decodable {
     let name: String
     let host: String
     var url: String? = nil
     var displayName: String? = nil
     var healthRevision: String? = nil
+    var probeModel: String? = nil
+    var probeReasoningEffort: String? = nil
+    var availableProbeModels: [APIProbeModelOption]? = nil
 
     var defaultTitle: String {
         let label = host.prefix { $0 != "." && $0 != ":" }
@@ -68,6 +76,13 @@ struct Snapshot: Decodable {
     var currentMessage: String = "正在识别默认 Codex 登录账户"
     var today: TodayStatus? = nil
     var agyWake: AntigravityWakeSnapshot? = nil
+    var codexWakeModel: String? = nil
+    var codexWakeReasoningEffort: String? = nil
+    var effectiveCodexWakeModel: String? = nil
+    var effectiveCodexWakeReasoningEffort: String? = nil
+    var recommendedCodexWakeModel: String? = nil
+    var recommendedCodexWakeReasoningEffort: String? = nil
+    var codexWakeModels: [WakeModelOption]? = nil
 
     var deduplicatedCards: [AccountCard] {
         var seen = Set<String>()
@@ -92,6 +107,39 @@ struct PeriodStatus: Decodable {
     var details: String? = nil
 }
 
+struct WakeModelOption: Decodable, Hashable, Identifiable {
+    let slug: String
+    let displayName: String?
+    let description: String?
+    let efforts: [String]
+    let recommendedEffort: String?
+    let isRecommended: Bool?
+
+    var id: String { slug }
+    var label: String {
+        let name = displayName?.isEmpty == false ? displayName! : slug
+        return isRecommended == true ? "\(name)（默认最轻）" : name
+    }
+}
+
+struct CodexWakeModelUpdate: Decodable {
+    var codexWakeModel: String? = nil
+    var codexWakeReasoningEffort: String? = nil
+    var effectiveCodexWakeModel: String? = nil
+    var effectiveCodexWakeReasoningEffort: String? = nil
+    var recommendedCodexWakeModel: String? = nil
+    var recommendedCodexWakeReasoningEffort: String? = nil
+    var codexWakeModels: [WakeModelOption]? = nil
+}
+
+struct AntigravityWakeModelOption: Decodable, Hashable, Identifiable {
+    let slug: String
+    let label: String
+    let pool: String
+
+    var id: String { slug }
+}
+
 struct AntigravityWakeTarget: Decodable, Equatable {
     let accountID: String
     let pool: String
@@ -103,6 +151,10 @@ struct AntigravityWakeSnapshot: Decodable {
     var onlySlot: String? = nil
     var targets: [AntigravityWakeTarget] = []
     var today: TodayStatus? = nil
+    var models: [AntigravityWakeModelOption]? = nil
+    var recommendedModels: [String: String]? = nil
+    var configuredModels: [String: String]? = nil
+    var modelsUpdatedAt: String? = nil
 }
 
 struct AccountSelection: Decodable {

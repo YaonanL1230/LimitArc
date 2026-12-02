@@ -281,3 +281,56 @@ class AntigravityWakeTests(unittest.TestCase):
             }) as attempted_helper:
                 self.assertEqual(agy_wake.run_slot(root, plan, LATE), 1)
                 self.assertEqual(attempted_helper.call_count, 1)
+
+    def test_models_cache_lightest_selection_and_pool_model_override(self):
+        sample_output = (
+            'Fetching available models...\n'
+            'gemini-4-neon-low\tGemini 4 Neon (Low)\n'
+            'gemini-4-pro-high\tGemini 4 Pro (High)\n'
+            'gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n'
+            'gemini-orchestrator\tOrchestrator\n'
+            'claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n'
+            'claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n'
+        )
+        parsed = agy_wake.parse_models_output(sample_output)
+        self.assertEqual(
+            [m['slug'] for m in parsed],
+            ['gemini-4-neon-low', 'gemini-4-pro-high', 'gemini-4-hydrogen-low', 'claude-opus-5-5-low', 'claude-sonnet-5-5-low'],
+        )
+        self.assertEqual(agy_wake.lightest_model(parsed, 'gemini'), 'gemini-4-hydrogen-low')
+        self.assertEqual(agy_wake.lightest_model(parsed, 'claude_gpt'), 'claude-sonnet-5-5-low')
+
+        import wake
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'config').mkdir()
+            (root / 'config/defaults.json').write_text((Path(__file__).resolve().parents[1] / 'config/defaults.json').read_text())
+            (root / 'config/local.json').write_text('{"target_timezone":"Asia/Shanghai","target_time":"06:00","target_times":["06:00","11:30"]}\n')
+            with patch.object(wake, 'ROOT', root), patch('power_schedule.sync', return_value={'synced': True}), \
+                    patch.object(agy_wake, '_resolve_agy_binary', return_value='/usr/local/bin/agy'), \
+                    patch.object(agy_wake.subprocess, 'run') as mock_run:
+                mock_run.return_value = unittest.mock.Mock(returncode=0, stdout=sample_output, stderr='')
+                refreshed = agy_wake.refresh_models_cache(root)
+                self.assertEqual(refreshed['recommendedModels'], {
+                    'gemini': 'gemini-4-hydrogen-low',
+                    'claude_gpt': 'claude-sonnet-5-5-low',
+                })
+
+                # Enabling pools defaults to recommended lightweight models.
+                snap = agy_wake.set_wake_toggle(root, 'current', True, pool='gemini')
+                self.assertEqual(snap['targets'], [{'accountID': 'current', 'pool': 'gemini', 'model': 'gemini-4-hydrogen-low'}])
+                self.assertEqual(snap['configuredModels'], {})
+
+                # Explicit model override updates active target and configuredModels.
+                override_snap = agy_wake.set_pool_model(root, 'gemini', 'gemini-4-pro-high')
+                self.assertEqual(override_snap['targets'], [{'accountID': 'current', 'pool': 'gemini', 'model': 'gemini-4-pro-high'}])
+                self.assertEqual(override_snap['configuredModels'], {'gemini': 'gemini-4-pro-high'})
+
+                # Cross-pool model is rejected.
+                with self.assertRaises(ValueError):
+                    agy_wake.set_pool_model(root, 'gemini', 'claude-sonnet-5-5-low')
+
+                # Resetting back to auto restores recommended model and clears configuredModels.
+                auto_snap = agy_wake.set_pool_model(root, 'gemini', None)
+                self.assertEqual(auto_snap['targets'], [{'accountID': 'current', 'pool': 'gemini', 'model': 'gemini-4-hydrogen-low'}])
+                self.assertEqual(auto_snap['configuredModels'], {})

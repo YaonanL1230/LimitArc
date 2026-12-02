@@ -21,6 +21,7 @@ STATE_ERROR = '无法读取已保存的 API 连接。'
 TRANSPORT_ERROR = 'API 地址必须使用 HTTPS。本机回环地址可以使用 HTTP。'
 MAX_KEY_LENGTH = 4096
 KEY_ERROR = 'API 密钥必须是 1–4096 个可见 ASCII 字符，且不能包含空白。请从提供方重新复制密钥。'
+VALID_REASONING_EFFORTS = frozenset({'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'})
 
 
 def _normalize_url(url):
@@ -103,6 +104,32 @@ def _display_name(value):
     return value or None
 
 
+def _probe_model(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError('检测模型名称必须是 1–128 个可见 ASCII 字符，且不能包含空白。')
+    value = value.strip()
+    if not value:
+        return None
+    if len(value) > 128 or not value.isascii() or not value.isprintable() or any(char.isspace() for char in value):
+        raise ValueError('检测模型名称必须是 1–128 个可见 ASCII 字符，且不能包含空白。')
+    return value
+
+
+def _probe_reasoning_effort(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError('推理档位无效。')
+    value = value.strip().lower()
+    if not value:
+        return None
+    if value not in VALID_REASONING_EFFORTS:
+        raise ValueError('推理档位无效。')
+    return value
+
+
 def _read(path):
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
@@ -114,7 +141,15 @@ def _read(path):
             if connection['name'] != name:
                 raise ValueError
             if isinstance(entry, dict):
-                connection['displayName'] = _display_name(entry.get('displayName', ''))
+                display_name = _display_name(entry.get('displayName', ''))
+                if display_name:
+                    connection['displayName'] = display_name
+                probe_model = _probe_model(entry.get('probeModel'))
+                if probe_model:
+                    connection['probeModel'] = probe_model
+                probe_effort = _probe_reasoning_effort(entry.get('probeReasoningEffort'))
+                if probe_effort:
+                    connection['probeReasoningEffort'] = probe_effort
             connections[name] = connection
         return connections
     except FileNotFoundError:
@@ -124,21 +159,30 @@ def _read(path):
 
 
 def _public(root, connection):
-    result = {field: connection[field] for field in ('name', 'host', 'url', 'displayName') if field in connection}
+    fields = ('name', 'host', 'url', 'displayName', 'probeModel', 'probeReasoningEffort')
+    result = {field: connection[field] for field in fields if connection.get(field)}
     try:
         metadata = _key_path(root, connection['name']).stat()
     except OSError:
         return result
-    # Invalidates connectivity observations after key replacement without reading the key.
+    # Invalidates connectivity observations after key or probe-model replacement without reading the key.
     revision = f'{metadata.st_ino}:{metadata.st_mtime_ns}:{metadata.st_ctime_ns}'
+    probe_model = connection.get('probeModel')
+    probe_effort = connection.get('probeReasoningEffort')
+    if probe_model or probe_effort:
+        revision += f'|{probe_model or ""}|{probe_effort or ""}'
     return {**result, 'healthRevision': hashlib.sha256(revision.encode()).hexdigest()}
 
 
 def _write(path, connections):
     data = {}
     for name, entry in connections.items():
-        label = entry.get('displayName')
-        data[name] = {'url': entry['url'], 'displayName': label} if label else entry['url']
+        record = {'url': entry['url']}
+        for field in ('displayName', 'probeModel', 'probeReasoningEffort'):
+            value = entry.get(field)
+            if value:
+                record[field] = value
+        data[name] = record if len(record) > 1 else entry['url']
     wake.atomic_write(path, (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode())
 
 
@@ -175,6 +219,33 @@ def add(root, url, key, display_name=''):
                     else:
                         wake.atomic_write(key_path, old_key)
                     raise
+    except BlockingIOError:
+        raise ValueError('API 连接正在保存，请稍后重试。') from None
+    return _public(root, connection)
+
+
+def set_probe_config(root, name, probe_model='', probe_reasoning_effort=''):
+    if not isinstance(name, str) or not VALID_NAME.fullmatch(name):
+        raise ValueError('找不到已保存的 API 连接。')
+    model = _probe_model(probe_model)
+    effort = _probe_reasoning_effort(probe_reasoning_effort)
+    path = root / STATE_PATH
+    try:
+        with locked(path.with_suffix('.lock')):
+            connections = _read(path)
+            connection = connections.get(name)
+            if connection is None:
+                raise ValueError('找不到已保存的 API 连接。')
+            changed = False
+            for field, value in (('probeModel', model), ('probeReasoningEffort', effort)):
+                if value != connection.get(field):
+                    if value:
+                        connection[field] = value
+                    else:
+                        connection.pop(field, None)
+                    changed = True
+            if changed:
+                _write(path, connections)
     except BlockingIOError:
         raise ValueError('API 连接正在保存，请稍后重试。') from None
     return _public(root, connection)

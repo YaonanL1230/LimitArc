@@ -6,6 +6,24 @@ struct APIResponseObservation: Decodable, Equatable {
             case responded, completed, unverified, streaming, retrying, access, limited, incompatible
             case timeout, gatewayTimeout, upstreamError, dns, tls, connection, stream, requestError
             case configuration
+
+            var isOutageFailure: Bool {
+                switch self {
+                case .timeout, .connection, .dns, .tls, .stream, .gatewayTimeout, .upstreamError:
+                    return true
+                default:
+                    return false
+                }
+            }
+
+            var isFailure: Bool {
+                switch self {
+                case .completed, .responded, .unverified, .streaming, .retrying:
+                    return false
+                default:
+                    return true
+                }
+            }
         }
 
         let observedAt: TimeInterval
@@ -19,8 +37,17 @@ struct APIResponseObservation: Decodable, Equatable {
             switch outcome {
             case .completed: return "生成完成"
             case .responded, .unverified: return "结果未确认"
-            case .streaming, .retrying: return "请求中"
-            case .timeout, .gatewayTimeout: return "请求超时"
+            case .streaming: return "请求中"
+            case .retrying: return "重试中"
+            case .timeout: return httpStatus.map { "请求超时 (HTTP \($0))" } ?? "请求超时"
+            case .gatewayTimeout: return httpStatus.map { "网关超时 (HTTP \($0))" } ?? "网关超时"
+            case .upstreamError: return httpStatus.map { "上游异常 (HTTP \($0))" } ?? "上游异常"
+            case .connection: return "连接失败"
+            case .dns: return "DNS 解析失败"
+            case .tls: return "TLS 握手失败"
+            case .stream: return "流中断"
+            case .limited: return httpStatus.map { "请求限流 (HTTP \($0))" } ?? "请求限流"
+            case .incompatible: return httpStatus.map { "请求不兼容 (HTTP \($0))" } ?? "请求不兼容"
             case .access:
                 switch httpStatus {
                 case 401: return "API 认证被拒绝"
@@ -28,7 +55,7 @@ struct APIResponseObservation: Decodable, Equatable {
                 default: return "API 访问被拒绝"
                 }
             case .configuration: return "配置不可用"
-            default: return "请求失败"
+            case .requestError: return httpStatus.map { "请求失败 (HTTP \($0))" } ?? "请求失败"
             }
         }
     }
@@ -64,6 +91,7 @@ final class EmeraldHealthMonitor {
     static let wakeGrace: TimeInterval = 25
     static let confirmationDelay: TimeInterval = 8
     static let manualCooldown: TimeInterval = 60
+    static let resultTTL: TimeInterval = 600
     static let enabledKey = "emeraldAutomaticHealthEnabled"
     private static let lastStartKey = "emeraldHealthLastStart"
     private static let lastResultKey = "emeraldHealthLastResult"
@@ -86,6 +114,10 @@ final class EmeraldHealthMonitor {
     private var target: Target?
     private var lastStart: Date?
     private var latest: APIResponseObservation.Event?
+    private var latestWasManual = false
+    private var lastReactivePassiveAt: TimeInterval?
+    private var reactiveFailureProbe = false
+    private var suppressedReactiveUntil: Date?
     private(set) var enabled: Bool
     var onChange: (() -> Void)?
 
@@ -118,7 +150,13 @@ final class EmeraldHealthMonitor {
         breakContinuity("route_change")
         self.target = target
         if let target { history.interrupt(target.name, at: now(), reason: "restart", fromLastSample: true) }
-        latest = target.flatMap { savedResult(for: $0) }
+        if let saved = target.flatMap({ savedResult(for: $0) }) {
+            latest = saved.event
+            latestWasManual = saved.manual
+        } else {
+            latest = nil
+            latestWasManual = false
+        }
         poll()
     }
 
@@ -131,16 +169,22 @@ final class EmeraldHealthMonitor {
     }
 
     func snapshot() -> APIHealthSnapshot {
+        let time = now().timeIntervalSince1970
+        let freshLatest = latest.flatMap { $0.isFresh(at: time) ? $0 : nil }
+        let confirming = enabled && pending != nil
         let phase: APIHealthSnapshot.Phase
-        if attempt != nil { phase = .detecting }
-        else if let latest { phase = latest.outcome == .completed ? .verified : .failed }
+        if attempt != nil || confirming { phase = .detecting }
+        else if let freshLatest { phase = freshLatest.outcome == .completed ? .verified : .failed }
         else { phase = .unverified }
         return APIHealthSnapshot(
             phase: phase,
-            observation: latest.map { APIResponseObservation(latest: $0, lastFailure: nil, activity: nil) },
-            checkedAt: latest.map { Date(timeIntervalSince1970: $0.observedAt) },
+            observation: freshLatest.map { APIResponseObservation(latest: $0, lastFailure: nil, activity: nil) },
+            checkedAt: freshLatest.map { Date(timeIntervalSince1970: $0.observedAt) },
             canCheck: canCheck,
-            outageStartedAt: outage.flatMap { $0.known ? $0.first : nil }
+            outageStartedAt: outage.flatMap { $0.known ? $0.first : nil },
+            isConfirming: confirming,
+            source: .active,
+            isManualResult: freshLatest != nil ? latestWasManual : false
         )
     }
 
@@ -155,17 +199,24 @@ final class EmeraldHealthMonitor {
         pending = nil
         healthyBaseline = false
         outage = nil
+        lastReactivePassiveAt = nil
+        reactiveFailureProbe = false
+        suppressedReactiveUntil = nil
     }
 
     func willSleep() {
         asleep = true
         breakContinuity("sleep")
+        latest = nil
+        latestWasManual = false
         refreshTimer()
     }
 
     func didWake() {
         if !asleep { breakContinuity("wake", fromLastSample: true) }
         asleep = false
+        latest = nil
+        latestWasManual = false
         wakeDeadline = now().addingTimeInterval(Self.wakeGrace)
         poll()
     }
@@ -193,16 +244,48 @@ final class EmeraldHealthMonitor {
 
     func checkNow() {
         guard canCheck else { return }
+        reactiveFailureProbe = false
         runProbe(source: "manual")
+    }
+
+    func observePassive(_ passive: APIHealthSnapshot) {
+        guard enabled, ready, pending == nil, elapsed(Self.manualCooldown) else { return }
+        let activeAt = latest?.observedAt ?? 0
+        if outage == nil {
+            guard suppressedReactiveUntil.map({ now() >= $0 }) ?? true else { return }
+            let eventAt: TimeInterval?
+            if passive.phase == .failed {
+                eventAt = passive.observation?.confirmedResult?.observedAt ?? passive.observation?.latest.observedAt
+            } else if passive.phase == .detecting, passive.observation?.activity?.outcome == .retrying {
+                eventAt = passive.observation?.activity?.observedAt
+            } else {
+                eventAt = nil
+            }
+            if let eventAt, eventAt > activeAt, eventAt != lastReactivePassiveAt {
+                lastReactivePassiveAt = eventAt
+                reactiveFailureProbe = true
+                runProbe(source: "automatic")
+            }
+            return
+        }
+        if passive.phase == .verified,
+           let eventAt = passive.observation?.confirmedResult?.observedAt ?? passive.observation?.latest.observedAt,
+           eventAt > activeAt, eventAt != lastReactivePassiveAt {
+            lastReactivePassiveAt = eventAt
+            reactiveFailureProbe = false
+            runProbe(source: "automatic")
+        }
     }
 
     private func runProbe(source: String) {
         guard let probe, let target else { return }
-        if let lastSample, !(0...365).contains(now().timeIntervalSince(lastSample)) {
+        if let lastSample, !(0...390).contains(now().timeIntervalSince(lastSample)) {
             breakContinuity("sampling_gap", fromLastSample: true)
         }
         let epoch = generation
         let monitored = enabled
+        let isReactive = reactiveFailureProbe
+        reactiveFailureProbe = false
         wakeDeadline = nil
         let id = UUID()
         let started = now()
@@ -216,12 +299,18 @@ final class EmeraldHealthMonitor {
             self.attempt = nil
             guard self.target == target, self.generation == epoch else { self.poll(); return }
             let completed = self.now()
+            if isReactive && result.outcome == .completed {
+                self.suppressedReactiveUntil = completed.addingTimeInterval(Self.interval)
+            }
             self.record(result, at: completed, route: target.name, source: source, monitored: monitored && self.enabled)
+            let isManual = source == "manual"
+            self.latestWasManual = isManual
             self.latest = APIResponseObservation.Event(
-                observedAt: completed.timeIntervalSince1970, expiresAt: Date.distantFuture.timeIntervalSince1970,
+                observedAt: completed.timeIntervalSince1970,
+                expiresAt: completed.timeIntervalSince1970 + Self.resultTTL,
                 httpStatus: result.httpStatus, outcome: result.outcome
             )
-            var saved: [String: Any] = ["name": target.name, "checkedAt": completed, "outcome": result.outcome.rawValue]
+            var saved: [String: Any] = ["name": target.name, "checkedAt": completed, "outcome": result.outcome.rawValue, "manual": isManual]
             saved["revision"] = target.revision
             saved["httpStatus"] = result.httpStatus
             self.preferences?.set(saved, forKey: Self.lastResultKey)
@@ -234,14 +323,14 @@ final class EmeraldHealthMonitor {
         var onset: EmeraldHistory.Onset?
         var disconnectionAt: Date?
         if monitored {
-            let transport = result.outcome == .timeout || result.outcome == .connection
+            let outageFailure = result.outcome.isOutageFailure
             if result.outcome == .completed {
                 pending = nil
                 outage = nil
                 healthyBaseline = true
-            } else if transport {
+            } else if outageFailure {
                 if outage != nil {
-                    if source != "confirmation" {
+                    if source == "automatic" {
                         disconnectionAt = date
                     }
                 } else if source == "confirmation", let pending {
@@ -260,15 +349,17 @@ final class EmeraldHealthMonitor {
                        disconnectionCategory: onset?.category ?? result.outcome.rawValue)
     }
 
-    private func savedResult(for target: Target) -> APIResponseObservation.Event? {
+    private func savedResult(for target: Target) -> (event: APIResponseObservation.Event, manual: Bool)? {
         guard let saved = preferences?.dictionary(forKey: Self.lastResultKey),
               saved["name"] as? String == target.name, saved["revision"] as? String == target.revision,
               let date = saved["checkedAt"] as? Date, date <= now(),
+              now().timeIntervalSince(date) < Self.resultTTL,
               let outcome = (saved["outcome"] as? String).flatMap(APIResponseObservation.Event.Outcome.init)
         else { return nil }
-        return APIResponseObservation.Event(observedAt: date.timeIntervalSince1970,
-                                            expiresAt: Date.distantFuture.timeIntervalSince1970,
-                                            httpStatus: saved["httpStatus"] as? Int, outcome: outcome)
+        let event = APIResponseObservation.Event(observedAt: date.timeIntervalSince1970,
+                                                 expiresAt: date.timeIntervalSince1970 + Self.resultTTL,
+                                                 httpStatus: saved["httpStatus"] as? Int, outcome: outcome)
+        return (event, saved["manual"] as? Bool ?? false)
     }
 
     private func refreshTimer() {
@@ -282,7 +373,9 @@ final class EmeraldHealthMonitor {
         else if let lastStart, lastStart.addingTimeInterval(Self.manualCooldown) > time {
             next = lastStart.addingTimeInterval(Self.manualCooldown)
         } else if enabled { next = lastStart?.addingTimeInterval(Self.interval) ?? time }
-        else { return }
+        else if let latest, latest.expiresAt > time.timeIntervalSince1970 {
+            next = Date(timeIntervalSince1970: latest.expiresAt)
+        } else { return }
         let timer = Timer(timeInterval: max(0.05, next.timeIntervalSince(time)), repeats: false) { [weak self] _ in
             self?.poll()
         }
@@ -299,11 +392,89 @@ struct APIHealthSnapshot {
         case unverified = "未验证"
     }
 
+    enum Source: Equatable {
+        case active, passive
+    }
+
     let phase: Phase
     let observation: APIResponseObservation?
     let checkedAt: Date?
     let canCheck: Bool
     var outageStartedAt: Date? = nil
+    var isConfirming: Bool = false
+    var source: Source = .active
+    var isManualResult: Bool = false
+    var note: String? = nil
+}
+
+enum APIHealthFusion {
+    static let passiveFailureOverrideWindow: TimeInterval = 180
+
+    static func combine(active: APIHealthSnapshot, passive: APIHealthSnapshot, now: Date) -> APIHealthSnapshot {
+        let passiveAt = timestamp(for: passive)
+        func wrappedPassive(note: String? = nil) -> APIHealthSnapshot {
+            APIHealthSnapshot(
+                phase: passive.phase,
+                observation: passive.observation,
+                checkedAt: passiveAt.map(Date.init(timeIntervalSince1970:)) ?? passive.checkedAt,
+                canCheck: active.canCheck,
+                outageStartedAt: nil,
+                isConfirming: false,
+                source: .passive,
+                isManualResult: false,
+                note: note
+            )
+        }
+
+        if active.phase == .detecting { return active }
+        if active.phase == .unverified {
+            return passive.phase != .unverified ? wrappedPassive() : active
+        }
+
+        let activeAt = active.observation?.latest.observedAt ?? active.checkedAt?.timeIntervalSince1970 ?? 0
+
+        if active.phase == .verified {
+            if passive.phase == .failed, let pAt = passiveAt {
+                if pAt > activeAt {
+                    return wrappedPassive()
+                }
+                if now.timeIntervalSince1970 - pAt < passiveFailureOverrideWindow {
+                    if !active.isManualResult {
+                        return wrappedPassive(note: "探针正常，但最近 Codex 调用失败")
+                    }
+                    var updated = active
+                    updated.note = "最近 Codex 请求曾异常"
+                    return updated
+                }
+            }
+            if passive.phase == .detecting, passive.observation?.activity?.outcome == .retrying, let pAt = passiveAt {
+                if pAt > activeAt || (!active.isManualResult && now.timeIntervalSince1970 - pAt < passiveFailureOverrideWindow) {
+                    return wrappedPassive()
+                }
+            }
+            return active
+        }
+
+        if active.phase == .failed {
+            if passive.phase == .verified, let pAt = passiveAt, pAt > activeAt {
+                return wrappedPassive(note: "最近 Codex 请求已确认完成")
+            }
+            return active
+        }
+
+        return active
+    }
+
+    private static func timestamp(for snapshot: APIHealthSnapshot) -> TimeInterval? {
+        switch snapshot.phase {
+        case .detecting:
+            return snapshot.observation?.activity?.observedAt ?? snapshot.observation?.latest.observedAt
+        case .failed, .verified:
+            return snapshot.observation?.confirmedResult?.observedAt ?? snapshot.observation?.latest.observedAt
+        case .unverified:
+            return nil
+        }
+    }
 }
 
 // Main-run-loop polling only launches the read-only helper when log files change.
@@ -386,7 +557,8 @@ final class APIHealthMonitor {
             phase = .unverified
         }
         return APIHealthSnapshot(phase: phase, observation: observation, checkedAt: checkedAt,
-                                 canCheck: reader != nil && connections.contains(name) && activeScan == nil)
+                                 canCheck: reader != nil && connections.contains(name) && activeScan == nil,
+                                 source: .passive)
     }
 
     func poll(force: Bool = false) {

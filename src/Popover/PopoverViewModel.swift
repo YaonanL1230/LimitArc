@@ -56,8 +56,11 @@ enum PopoverAction {
     case refreshAPIHistory
     case editSchedule, wakeRecords(PanelService), wakePeriod(PanelService, String)
     case toggleCodexWake(String, Bool)
+    case setCodexWakeModel(String?, String?)
     case toggleAntigravityWake(Bool)
     case togglePoolWake(AntigravityPool, Bool)
+    case setAntigravityWakeModel(AntigravityPool, String?)
+    case refreshAntigravityWakeModels
     case dismissSwitchRecommendation(String)
 }
 
@@ -180,15 +183,20 @@ struct PopoverEmeraldStatus {
     var disconnections: String { week.map { "\($0.count) 次" } ?? "–" }
 
     private var isDisconnected: Bool {
-        let outcome = health?.observation?.latest.outcome
-        return phase == .failed && (outcome == .connection || outcome == .timeout)
+        let outcome = health?.observation?.confirmedResult?.outcome ?? health?.observation?.latest.outcome
+        return phase == .failed && (outcome?.isOutageFailure == true)
     }
 
     var status: String {
         switch phase {
         case .verified: return "已连通"
-        case .detecting: return "检测中…"
-        case .failed: return isDisconnected ? "已断连" : "检测失败"
+        case .detecting:
+            if health?.isConfirming == true { return "复检中…" }
+            if health?.source == .passive && health?.observation?.activity?.outcome == .retrying { return "重试中…" }
+            return "检测中…"
+        case .failed:
+            if health?.source == .passive { return "调用失败" }
+            return isDisconnected ? "已断连" : "检测失败"
         case .unverified: return "未检测"
         }
     }
@@ -200,16 +208,40 @@ struct PopoverEmeraldStatus {
     }
 
     func inlineStatus(now: Date) -> String {
-        let detail = phase == .verified ? health?.checkedAt.map { QuotaDisplayTime.updatedClockString($0) } : outageDuration(now: now)
+        let detail: String?
+        switch phase {
+        case .verified:
+            detail = health?.checkedAt.map { QuotaDisplayTime.updatedClockString($0) }
+        case .failed:
+            if health?.source == .passive {
+                detail = health?.checkedAt.map { QuotaDisplayTime.updatedClockString($0) }
+            } else {
+                detail = outageDuration(now: now)
+            }
+        case .detecting, .unverified:
+            detail = nil
+        }
         return [status, detail].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private var probeModelSummary: String? {
+        let model = connection?.probeModel
+        let effort = connection?.probeReasoningEffort
+        if let model, let effort { return "检测模型 \(model) (\(effort))" }
+        if let model { return "检测模型 \(model)" }
+        if let effort { return "检测推理 \(effort)" }
+        return nil
     }
 
     func helpText(current: Bool, now: Date) -> String {
         let latest = health?.checkedAt.map(QuotaDisplayTime.compactTimestamp) ?? "–"
         let cadence = "每 \(Int(EmeraldHealthMonitor.interval / 60)) 分钟"
+        let timeLabel = health?.source == .passive ? "最近调用 \(latest)" : "最近检测 \(latest)"
+        let outcomeLabel = health?.observation?.confirmedResult?.resultLabel ?? health?.observation?.latest.resultLabel
         return ["\(connection?.title ?? "监控连接") · \(status)", current ? "当前路由" : nil, outageDuration(now: now),
-                "最近检测 \(latest)", health?.observation?.latest.resultLabel, "本周可用率 \(availability)",
-                "确认断连 \(disconnections)", automatic ? "自动检测 · \(cadence)" : "自动检测已关闭 · 启用后\(cadence)"]
+                timeLabel, outcomeLabel, health?.note, "本周可用率 \(availability)",
+                "确认断连 \(disconnections)", automatic ? "自动检测 · \(cadence)" : "自动检测已关闭 · 启用后\(cadence)",
+                probeModelSummary]
             .compactMap { $0 }.joined(separator: "\n")
     }
 }
@@ -239,7 +271,9 @@ struct PopoverData {
 
     var savingSchedule = false
     var updatingCodexWake: String? = nil
+    var updatingCodexWakeModel = false
     var updatingAntigravityWake: String? = nil
+    var refreshingAntigravityWakeModels = false
     var codexWakeFeedback: [String: String] = [:]
     var antigravityWakeFeedback: String? = nil
     var readingDetails = false
@@ -447,6 +481,47 @@ struct PopoverData {
         return snapshot.agyWake?.targets.first {
             $0.accountID == AntigravityQuotaSnapshot.currentAccountID && $0.pool == pool.wakeKey
         }?.model ?? snapshot.agyWake?.targets.first { $0.pool == pool.wakeKey }?.model
+    }
+
+    var codexWakeModelOptions: [WakeModelOption] { snapshot.codexWakeModels ?? [] }
+
+    var codexWakeModelLabel: String {
+        if let explicit = snapshot.codexWakeModel, !explicit.isEmpty { return explicit }
+        if let effective = snapshot.effectiveCodexWakeModel, !effective.isEmpty { return "自动最轻 (\(effective))" }
+        return "自动最轻"
+    }
+
+    var codexWakeEffortLabel: String {
+        if let explicit = snapshot.codexWakeReasoningEffort, !explicit.isEmpty { return explicit }
+        return "最低 (\(snapshot.effectiveCodexWakeReasoningEffort ?? "low"))"
+    }
+
+    var codexWakeAvailableEfforts: [String] {
+        let activeSlug = snapshot.codexWakeModel ?? snapshot.effectiveCodexWakeModel
+        if let match = codexWakeModelOptions.first(where: { $0.slug == activeSlug }), !match.efforts.isEmpty {
+            return match.efforts
+        }
+        return ["low", "medium", "high"]
+    }
+
+    func antigravityWakeModelOptions(for pool: AntigravityPool) -> [AntigravityWakeModelOption] {
+        (snapshot.agyWake?.models ?? []).filter { $0.pool == pool.wakeKey }
+    }
+
+    func recommendedAntigravityWakeModel(for pool: AntigravityPool) -> String {
+        snapshot.agyWake?.recommendedModels?[pool.wakeKey]
+            ?? (pool == .gemini ? "gemini-4-hydrogen-low" : "claude-sonnet-5-5-low")
+    }
+
+    func configuredAntigravityWakeModel(for pool: AntigravityPool) -> String? {
+        snapshot.agyWake?.configuredModels?[pool.wakeKey]
+    }
+
+    func antigravityWakeModelLabel(for pool: AntigravityPool) -> String {
+        if let configured = configuredAntigravityWakeModel(for: pool), !configured.isEmpty {
+            return configured
+        }
+        return "自动最轻 (\(recommendedAntigravityWakeModel(for: pool)))"
     }
 }
 

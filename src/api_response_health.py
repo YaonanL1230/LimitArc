@@ -111,11 +111,20 @@ def _turn_status(history, request):
                  CASE WHEN instr(lower(error_json), 'stream disconnected before completion') > 0
                         OR instr(lower(error_json), '"responsestreamdisconnected"') > 0
                         OR instr(lower(error_json), '"responsestreamconnectionfailed"') > 0 THEN 'stream'
-                      WHEN instr(lower(error_json), 'inputitemwire') > 0 THEN 'incompatible'
+                      WHEN instr(lower(error_json), 'httpconnectionfailed') > 0
+                        OR instr(lower(error_json), 'connection failed: error sending request') > 0 THEN 'connection'
+                      WHEN instr(lower(error_json), 'unexpected status 504') > 0 THEN 'gatewayTimeout'
+                      WHEN instr(lower(error_json), 'unexpected status 500') > 0
+                        OR instr(lower(error_json), 'unexpected status 502') > 0
+                        OR instr(lower(error_json), 'unexpected status 503') > 0
+                        OR instr(lower(error_json), '"serveroverloaded"') > 0
+                        OR instr(lower(error_json), '"internalservererror"') > 0 THEN 'upstreamError'
+                      WHEN instr(lower(error_json), 'inputitemwire') > 0
+                        OR instr(lower(error_json), 'badrequesterror') > 0
+                        OR instr(lower(error_json), 'invalid json data') > 0
+                        OR instr(lower(error_json), 'failed to deserialize the json body') > 0 THEN 'incompatible'
                       WHEN instr(lower(error_json), '"usagelimitexceeded"') > 0 THEN 'limited'
                       WHEN instr(lower(error_json), '"unauthorized"') > 0 THEN 'access'
-                      WHEN instr(lower(error_json), '"serveroverloaded"') > 0
-                        OR instr(lower(error_json), '"internalservererror"') > 0 THEN 'upstreamError'
                  END
                FROM thread_turns WHERE thread_id=? AND turn_id=?""",
             (request.thread, request.turn),
@@ -157,20 +166,17 @@ def _resolve_request(request, now, turn_status, next_event, *, require_terminal=
     if request.outcome not in ('responded', 'transportUnknown'):
         return request
     if not request.thread or not request.turn:
-        return replace(request, outcome='unverified') if request.outcome == 'transportUnknown' else request
+        return replace(request, outcome='stream') if request.outcome == 'transportUnknown' else request
     turn = turn_status(request)
     if turn and turn[0] == 'interrupted':
         return None
-    if request.outcome == 'transportUnknown' and not require_terminal:
-        return replace(request, outcome='stream' if turn and turn[2] == 'stream' else 'unverified')
     completed_at = turn[1] if turn and isinstance(turn[1], int) else None
     terminal_time = completed_at if completed_at is not None and int(request.at) <= completed_at <= now else None
-    # An ambiguous transport record needs an attributable terminal error.
     if request.outcome == 'transportUnknown':
-        if (terminal_time is not None and turn[0] == 'failed' and turn[2] == 'stream'
+        if (terminal_time is not None and turn[0] == 'failed' and turn[2]
                 and not next_event(request, terminal_time)):
-            return replace(request, order=max(request.order, (terminal_time, 0, request.order[2])), outcome='stream')
-        return replace(request, outcome='unverified')
+            return replace(request, order=max(request.order, (terminal_time, 0, request.order[2])), outcome=turn[2])
+        return replace(request, outcome='stream')
     followup = next_event(request, terminal_time if terminal_time is not None else int(now))
     if followup:
         if followup[2] == 'retry':

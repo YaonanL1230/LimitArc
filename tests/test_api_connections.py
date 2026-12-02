@@ -140,3 +140,34 @@ class APIConnectionTests(unittest.TestCase):
                 api_connections.add(self.root, 'https://api.example.test/v1', 'fixture-key')
         self.assertEqual(list((self.root / api_connections.KEYS_PATH).iterdir()), [])
         self.assertFalse(self.path.exists())
+
+    def test_probe_config_updates_revision_survives_edits_and_clears_cleanly(self):
+        url = 'https://gateway.example:8443/v1'
+        base = api_connections.add(self.root, url, 'old-key')
+        name = base['name']
+
+        configured = api_connections.set_probe_config(self.root, name, ' gpt-6.1-terra ', ' LOW ')
+        self.assertEqual(configured['probeModel'], 'gpt-6.1-terra')
+        self.assertEqual(configured['probeReasoningEffort'], 'low')
+        self.assertNotEqual(configured['healthRevision'], base['healthRevision'])
+        self.assertEqual(api_connections.find(self.root, name)['probeModel'], 'gpt-6.1-terra')
+        self.assertEqual(api_connections.find(self.root, name)['probeReasoningEffort'], 'low')
+
+        renamed = api_connections.rename(self.root, name, 'Emerald API')
+        self.assertEqual(renamed['probeModel'], 'gpt-6.1-terra')
+        self.assertEqual(renamed['probeReasoningEffort'], 'low')
+
+        rekeyed = api_connections.add(self.root, url, 'new-key')
+        self.assertEqual(rekeyed['probeModel'], 'gpt-6.1-terra')
+        self.assertEqual(rekeyed['probeReasoningEffort'], 'low')
+
+        with self.assertRaises(ValueError):
+            api_connections.set_probe_config(self.root, name, 'bad model', 'low')
+        with self.assertRaises(ValueError):
+            api_connections.set_probe_config(self.root, name, 'gpt-6.1-terra', 'invalid')
+
+        api_connections.rename(self.root, name, '')
+        cleared = api_connections.set_probe_config(self.root, name, '', '')
+        self.assertNotIn('probeModel', cleared)
+        self.assertNotIn('probeReasoningEffort', cleared)
+        self.assertEqual(json.loads(self.path.read_text()), {name: url})

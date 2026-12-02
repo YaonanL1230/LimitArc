@@ -68,14 +68,14 @@ The daily launch agent can optionally run the currently signed-in local Antigrav
       {
         "account_id": "current",
         "pool": "gemini",
-        "model": "gemini-3.8-flash-medium"
+        "model": "gemini-4-hydrogen-low"
       }
     ]
   }
 }
 ```
 
-Use `"account_id": "current"` and at most one model per pool (`gemini` and `claude_gpt`), choosing a model slug accessible to the active account.
+Use `"account_id": "current"` and at most one model per pool (`gemini` and `claude_gpt`). By default LimitArc chooses the lightest cached model per pool (`gemini-4-hydrogen-low` and `claude-sonnet-5-5-low` fallback, updated from `agy models` and cached in `.local/state/agy-models-cache.json`). You can override or refresh available pool models in **定时与自动唤醒…**.
 
 ### Preview, pilot runs & verification
 
@@ -111,9 +111,10 @@ Use `"account_id": "current"` and at most one model per pool (`gemini` and `clau
 - **Optional CC Switch compatibility**: If your Codex configuration uses the shared `custom` provider convention (such as with [CC Switch](https://github.com/farion1231/cc-switch)), LimitArc preserves `custom` as the provider ID across switches and picks up locally generated model catalogs for exact URL matches. Use **重新应用配置** (Reapply Configuration) in **账号管理** (`⌘,`) to adopt the shared ID or reload an updated local catalog.
 - **Active sessions**: LimitArc prompts for confirmation if an active task is detected on the shared Codex server. Running Codex processes or external client tabs may retain the previous endpoint/model catalog until reopened, or you can use *"Fork from this response"* below the last completed reply if the provider ID differs.
 
-### Account wake toggles & retries
+### Account wake toggles, wake models & retries
 
 - Toggling an account's **自动唤醒** switch in **定时与自动唤醒…** atomically updates its `enabled` flag in `config/local.json`. Disabled accounts are skipped by scheduled and manual runs while remaining selectable for interactive switching.
+- Codex scheduled/manual wake requests default to the lightest visible model discovered in `models_cache.json` (e.g., `gpt-6-luna`) at its lowest reasoning effort (e.g., `low`), passed via `--model` and `-c model_reasoning_effort="..."` alongside `--ignore-user-config`. You can override `codex_wake_model` / `codex_wake_reasoning_effort` in **定时与自动唤醒…** (stored in `config/local.json`).
 - Menu-triggered manual runs and retries first check fresh server quotas (both 5-hour and weekly > 0) and require explicit user confirmation; opening the preview never sends a model prompt.
 - Post-run quota verification checks for a fresh reading within 90 seconds. If post-run verification fails, details report `重置未验证` (Reset Unverified); unchanged future 5-hour reset timestamps with matching fingerprints report `已执行 · 未重置`.
 - Failed scheduled account runs offer **重试唤醒** (Retry Wake) bound by a context token (invalidated if the date, account enablement, or source run changes). Original failures remain in SQLite, linked retries live in `wake_retries`, and independent manual runs (`./src/wake.sh --manual`) never count toward today's scheduled completion denominator.
@@ -127,11 +128,12 @@ In **账号管理 → Codex 自定义 API → 监控连接** (Account Manager �
 ### Active health checks (opt-in)
 
 - **自动健康检测** (Auto Health Check) is **off by default**. When enabled, it runs a standalone generation check on startup and every **5 minutes** while LimitArc is running and the Mac is awake.
-- It sends a small `POST /responses` request (20-second deadline, 64-token output limit, 60-second manual cooldown) using the saved URL/key, matching model catalog default (when present), and environment or macOS HTTP(S) proxy settings. Because each generation probe can consume API credits, **⌘R** quota refreshes never trigger a generation check.
-- **Outage confirmation & recovery**:
-  - HTTP `401` (auth), `403` (access denied), and `407` (proxy auth) are distinguished in details.
-  - A transport failure or timeout schedules one confirmation probe **8 seconds** later. Two consecutive transport failures confirm an outage dated to the first failure; HTTP errors, rejected credentials, rate limits, and transient single failures do not start outages.
-  - System wake triggers a 25-second silent grace period. Sleep, restarts, route switches, and sampling gaps break continuity without fabricating durations.
+- It sends a small `POST /responses` request (30-second deadline, 256-token output limit, 60-second manual cooldown) using the saved URL/key, optional per-connection **检测模型 / 推理档位** override (configured in **账号管理 → Codex 自定义 API**, without altering Codex's active default model), or otherwise the matching CC Switch model catalog default (or Codex `config.toml` fallback for the same exact URL), and environment or macOS HTTP(S) proxy settings. Because each generation probe can consume API credits, **⌘R** quota refreshes never trigger a generation check.
+- **Outage confirmation, freshness & signal fusion**:
+  - HTTP `401` (auth), `403` (access denied), and `407` (proxy auth) are distinguished in details, alongside HTTP status codes for `400`, `408`, `429`, `504`, and `5xx`.
+  - Transport/DNS/TLS errors, mid-stream disconnections (`stream`), `504`, and `5xx` upstream errors schedule one confirmation probe **8 seconds** later (showing `复检中…` while pending). Two consecutive outage failures confirm an outage dated to the first failure; auth/rate-limit/incompatible responses and transient single failures do not start outages, and manual checks during an active outage do not duplicate disconnection counts.
+  - Active results expire after **10 minutes** (`未检测`) and are cleared on sleep/wake; system wake triggers a 25-second silent grace period. Sleep, restarts, route switches, and sampling gaps break continuity without fabricating durations.
+  - For the monitored route, active probes are fused with passive Codex log observations (`APIHealthFusion`): newer or recent (`≤ 180s`) real Codex failures/retries override a passing periodic probe (`调用失败` / `重试中…`) and trigger an opt-in reactive recheck (cooldown-bounded and suppressed for 5 minutes if the light probe still passes), while newer real Codex completions can clear stale active failures.
 - **Statistics dashboard (`断连统计与仪表盘`)**:
   - Backed by `.local/state/emerald-health.sqlite3` (disabling checks or removing a route preserves history).
   - Provides **按小时** (24 hourly stacked bars), **按星期** (7 daily totals; click a day to drill down), and a long-term weekday × hour heatmap with configurable range (`4 weeks`, `12 weeks`, `all`), metric (`disconnections per 100 monitored hours`, `raw count`, `availability rate`), and reporting zone (`UTC+8` default or local time zone).

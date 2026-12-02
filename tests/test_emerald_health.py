@@ -65,7 +65,7 @@ class EmeraldProbeTests(unittest.TestCase):
         path, key, payload = self.attempts[0]
         self.assertEqual((path, key), ('/v1/responses', 'Bearer fixture-key'))
         self.assertEqual(payload['model'], 'fixture-model')
-        self.assertEqual(payload['max_output_tokens'], 64)
+        self.assertEqual(payload['max_output_tokens'], 256)
         self.assertEqual(payload['reasoning'], {'effort': 'low'})
         self.assertFalse(payload['store'])
 
@@ -128,3 +128,96 @@ class EmeraldProbeTests(unittest.TestCase):
         self.headers = {'Content-Type': 'text/html'}
         self.body = b'<html>gateway error</html>'
         self.assertEqual(self.check(), {'outcome': 'requestError', 'httpStatus': 200})
+
+    def test_http_error_categories_distinguish_upstream_gateway_timeout_and_client(self):
+        for status, expected in (
+            (500, 'upstreamError'),
+            (502, 'upstreamError'),
+            (503, 'upstreamError'),
+            (504, 'gatewayTimeout'),
+            (408, 'timeout'),
+            (400, 'incompatible'),
+        ):
+            self.status = status
+            self.assertEqual(self.check(), {'outcome': expected, 'httpStatus': status})
+
+    def test_midstream_truncation_reports_stream_without_crashing(self):
+        self.headers = {'Content-Type': 'text/event-stream', 'Content-Length': '1024'}
+        self.body = b'data: {"type":"response.created"}\n\n'
+        self.assertEqual(self.check(), {'outcome': 'stream', 'httpStatus': 200})
+
+    def test_incomplete_only_passes_when_output_hit_max_output_tokens(self):
+        self.body = (
+            b'data: {"type":"response.incomplete","response":{"status":"incomplete",'
+            b'"incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message"}]}}\n\n'
+        )
+        self.assertEqual(self.check(), {'outcome': 'completed', 'httpStatus': 200})
+        self.body = (
+            b'data: {"type":"response.incomplete","response":{"status":"incomplete",'
+            b'"incomplete_details":{"reason":"max_output_tokens"},"output":[]}}\n\n'
+        )
+        self.assertEqual(self.check(), {'outcome': 'requestError', 'httpStatus': 200})
+
+    def test_codex_config_fallback_matches_exact_url_and_catalog_levels(self):
+        with TemporaryDirectory() as home_dir:
+            home = Path(home_dir)
+            codex_dir = home / '.codex'
+            codex_dir.mkdir()
+            catalog = codex_dir / 'catalog.json'
+            catalog.write_text(json.dumps({
+                'models': [{'slug': 'fallback-model', 'supported_reasoning_levels': [{'effort': 'low'}, {'effort': 'high'}]}]
+            }), encoding='utf-8')
+            (codex_dir / 'config.toml').write_text(
+                f'model = "fallback-model"\n'
+                f'model_provider = "emerald"\n'
+                f'model_catalog_json = "{catalog}"\n\n'
+                f'[model_providers.emerald]\n'
+                f'base_url = "{self.base}/"\n',
+                encoding='utf-8',
+            )
+            with patch.dict(os.environ, {'no_proxy': '127.0.0.1'}, clear=True), patch.object(
+                    emerald_health.cc_switch_models, 'saved_model', return_value=None):
+                result = emerald_health.check(self.root, self.name, home=home)
+                self.assertEqual(result, {'outcome': 'completed', 'httpStatus': 200})
+                self.assertEqual(self.attempts[-1][2]['model'], 'fallback-model')
+                self.assertEqual(self.attempts[-1][2]['reasoning'], {'effort': 'low'})
+
+                # Mismatched URL must still return configuration without sending a request.
+                (codex_dir / 'config.toml').write_text(
+                    'model = "fallback-model"\nmodel_provider = "emerald"\n\n'
+                    '[model_providers.emerald]\nbase_url = "https://other.invalid/v1"\n',
+                    encoding='utf-8',
+                )
+                count_before = len(self.attempts)
+                self.assertEqual(emerald_health.check(self.root, self.name, home=home),
+                                 {'outcome': 'configuration', 'httpStatus': None})
+                self.assertEqual(len(self.attempts), count_before)
+
+    def test_probe_model_and_reasoning_effort_override(self):
+        # 1. Explicit probeModel + probeReasoningEffort works even without CC Switch / config default.
+        api_connections.set_probe_config(self.root, self.name, 'gpt-6.1-terra', 'low')
+        with patch.dict(os.environ, {'no_proxy': '127.0.0.1'}, clear=True), patch.object(
+                emerald_health.cc_switch_models, 'saved_model', return_value=None):
+            self.assertEqual(emerald_health.check(self.root, self.name), {'outcome': 'completed', 'httpStatus': 200})
+        self.assertEqual(self.attempts[-1][2]['model'], 'gpt-6.1-terra')
+        self.assertEqual(self.attempts[-1][2]['reasoning'], {'effort': 'low'})
+
+        # 2. Explicit probeModel without effort picks lowest effort from saved api-models catalog.
+        models_dir = self.root / '.local/state/api-models'
+        models_dir.mkdir(parents=True, exist_ok=True)
+        (models_dir / f'{self.name}-{"0" * 64}.json').write_text(json.dumps({
+            'models': [{'slug': 'gpt-6.1-terra',
+                        'supported_reasoning_levels': [{'effort': 'none'}, {'effort': 'low'}]}]
+        }), encoding='utf-8')
+        api_connections.set_probe_config(self.root, self.name, 'gpt-6.1-terra', '')
+        with patch.dict(os.environ, {'no_proxy': '127.0.0.1'}, clear=True), patch.object(
+                emerald_health.cc_switch_models, 'saved_model', return_value=None), patch.object(
+                emerald_health.cc_switch_models, 'available_models', return_value=[]):
+            self.assertEqual(emerald_health.check(self.root, self.name), {'outcome': 'completed', 'httpStatus': 200})
+        self.assertEqual(self.attempts[-1][2]['reasoning'], {'effort': 'none'})
+
+        # 3. Effort override alone applies to default model.
+        api_connections.set_probe_config(self.root, self.name, '', 'none')
+        self.assertEqual(self.check(), {'outcome': 'completed', 'httpStatus': 200})
+        self.assertEqual(self.attempts[-1][2]['model'], 'fixture-model')
+        self.assertEqual(self.attempts[-1][2]['reasoning'], {'effort': 'none'})

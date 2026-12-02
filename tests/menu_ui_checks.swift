@@ -50,12 +50,19 @@ final class PopoverFixture {
     }
 
     func chooseMoreItem(_ title: String?, check: @escaping (NSMenu) -> Void = { _ in }) {
-        let input = NativeMenuInput(identifier: "popover-more-menu", selection: title, check: check)
-        defer { input.stop() }
-        let frame = moreButtonFrame!
-        click(x: frame.midX, fromTop: view.bounds.maxY - frame.midY)
-        assert(input.opened, "The More button must open a native NSMenu")
-        assert(!input.timedOut, "The native menu must stop tracking after selection")
+        for attempt in 0..<2 {
+            NSApp.activate(ignoringOtherApps: true)
+            view.window?.makeKey()
+            let input = NativeMenuInput(identifier: "popover-more-menu", selection: title, check: check)
+            defer { input.stop() }
+            let frame = moreButtonFrame!
+            click(x: frame.midX, fromTop: view.bounds.maxY - frame.midY)
+            assert(input.opened, "The More button must open a native NSMenu")
+            assert(!input.timedOut, "The native menu must stop tracking after selection")
+            if input.completed { return }
+            assert(attempt == 0, "The native menu must process the selected item before closing")
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
     }
 
     init(host: PopoverHost) {
@@ -199,8 +206,10 @@ private final class NativeMenuInput: NSObject {
     let selection: String?
     let check: (NSMenu) -> Void
     private(set) var opened = false
+    private(set) var completed = false
     private(set) var timedOut = false
     private weak var menu: NSMenu?
+    private var inputTimer: Timer?
     private var timeout: Timer?
 
     init(identifier: String, selection: String?, check: @escaping (NSMenu) -> Void) {
@@ -213,6 +222,7 @@ private final class NativeMenuInput: NSObject {
     }
 
     func stop() {
+        inputTimer?.invalidate()
         timeout?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
@@ -221,8 +231,9 @@ private final class NativeMenuInput: NSObject {
         guard let menu = notification.object as? NSMenu, menu.identifier == identifier else { return }
         self.menu = menu
         opened = true
-        let input = Timer(timeInterval: 0.04, target: self, selector: #selector(sendSelection), userInfo: nil, repeats: false)
+        let input = Timer(timeInterval: 0.0, target: self, selector: #selector(sendSelection), userInfo: nil, repeats: false)
         let timeout = Timer(timeInterval: 1, target: self, selector: #selector(cancelOnTimeout), userInfo: nil, repeats: false)
+        self.inputTimer = input
         self.timeout = timeout
         for timer in [input, timeout] {
             RunLoop.main.add(timer, forMode: .eventTracking)
@@ -240,6 +251,7 @@ private final class NativeMenuInput: NSObject {
             let item = menu.items[index]
             assert(NSApp.sendAction(item.action!, to: item.target, from: item))
         }
+        completed = true
         menu.cancelTrackingWithoutAnimation()
     }
 
@@ -501,6 +513,28 @@ emeraldStatus.health = .init(phase: .failed, observation: .init(latest: accessFa
                             checkedAt: emeraldCheckTime, canCheck: true)
 assert(emeraldStatus.inlineStatus(now: emeraldCheckTime) == "检测失败")
 assert(emeraldStatus.helpText(current: false, now: emeraldCheckTime).contains("API 认证被拒绝"))
+let passiveStreamFailure = APIResponseObservation.Event(observedAt: emeraldCheckTime.timeIntervalSince1970,
+                                                        expiresAt: emeraldCheckTime.timeIntervalSince1970 + 600,
+                                                        httpStatus: nil, outcome: .stream)
+emeraldStatus.health = .init(phase: .failed,
+                             observation: .init(latest: passiveStreamFailure, lastFailure: passiveStreamFailure, activity: nil),
+                             checkedAt: emeraldCheckTime, canCheck: true, source: .passive,
+                             note: "探针正常，但最近 Codex 调用失败")
+assert(emeraldStatus.inlineStatus(now: emeraldCheckTime) == "调用失败 · \(QuotaDisplayTime.updatedClockString(emeraldCheckTime))")
+assert(emeraldStatus.helpText(current: false, now: emeraldCheckTime).contains("最近调用"))
+assert(emeraldStatus.helpText(current: false, now: emeraldCheckTime).contains("探针正常，但最近 Codex 调用失败"))
+emeraldStatus.health = .init(phase: .detecting,
+                             observation: .init(latest: passiveStreamFailure, lastFailure: passiveStreamFailure,
+                                                activity: .init(observedAt: emeraldCheckTime.timeIntervalSince1970,
+                                                                expiresAt: emeraldCheckTime.timeIntervalSince1970 + 600,
+                                                                httpStatus: nil, outcome: .retrying)),
+                             checkedAt: emeraldCheckTime, canCheck: true, source: .passive)
+assert(emeraldStatus.inlineStatus(now: emeraldCheckTime) == "重试中…")
+emeraldStatus.connection = APIConnection(
+    name: "api-1", host: "gateway1.example", displayName: "Emerald API",
+    probeModel: "gpt-6.1-terra", probeReasoningEffort: "low"
+)
+assert(emeraldStatus.helpText(current: false, now: emeraldCheckTime).contains("检测模型 gpt-6.1-terra (low)"))
 assert(PopoverEmeraldStatus().inlineStatus(now: emeraldCheckTime) == "未检测")
 let justBeforeReset = Date(timeIntervalSince1970: 4660.2)
 assert(PopoverQuotaPair(codex: clockQuota, now: justBeforeReset).fiveHour.resetText(for: .fiveHour, now: justBeforeReset) == "<1m 后")
@@ -1788,6 +1822,104 @@ do {
 print("Wake settings checks passed: account toggles, model-pool toggle, and saved-state feedback.")
 print("Codex rename checks passed: inline pencil, existing save command, and preserved active account.")
 
+// Exercise wake model selection actions for Codex and Antigravity without disturbing the existing wake-argv sequence above.
+do {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("src", isDirectory: true)
+    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+    let log = root.appendingPathComponent("model-argv.jsonl")
+    try """
+    from pathlib import Path
+    import json, sys
+    args = sys.argv[1:]
+    with (Path(__file__).resolve().parent.parent / 'model-argv.jsonl').open('a') as log:
+        print(json.dumps(args), file=log)
+    if args[0] == 'codex-wake-model':
+        model = next((a.split('=', 1)[1] for a in args if a.startswith('--model=')), '') or None
+        effort = next((a.split('=', 1)[1] for a in args if a.startswith('--effort=')), '') or None
+        print(json.dumps({
+            'codexWakeModel': model,
+            'codexWakeReasoningEffort': effort,
+            'effectiveCodexWakeModel': model or 'gpt-6-luna',
+            'effectiveCodexWakeReasoningEffort': effort or 'low',
+            'recommendedCodexWakeModel': 'gpt-6-luna',
+            'recommendedCodexWakeReasoningEffort': 'low',
+        }))
+    elif args[0] == 'agy-wake-models':
+        print(json.dumps({
+            'enabled': True,
+            'targets': [{'accountID': 'current', 'pool': 'gemini', 'model': 'gemini-4-hydrogen-low'}],
+            'models': [
+                {'slug': 'gemini-4-hydrogen-low', 'label': 'Gemini 4 Hydrogen (Low)', 'pool': 'gemini'},
+                {'slug': 'gemini-4-carbon-low', 'label': 'Gemini 4 Carbon (Low)', 'pool': 'gemini'},
+            ],
+            'recommendedModels': {'gemini': 'gemini-4-hydrogen-low', 'claude_gpt': 'claude-sonnet-5-5-low'},
+            'configuredModels': {},
+            'modelsUpdatedAt': '2026-12-02T03:00:00Z',
+        }))
+    elif args[0] == 'agy-wake-model':
+        model = next((a.split('=', 1)[1] for a in args if a.startswith('--model=')), '') or None
+        effective = model or 'gemini-4-hydrogen-low'
+        print(json.dumps({
+            'enabled': True,
+            'targets': [{'accountID': 'current', 'pool': 'gemini', 'model': effective}],
+            'models': [
+                {'slug': 'gemini-4-hydrogen-low', 'label': 'Gemini 4 Hydrogen (Low)', 'pool': 'gemini'},
+                {'slug': 'gemini-4-carbon-low', 'label': 'Gemini 4 Carbon (Low)', 'pool': 'gemini'},
+            ],
+            'recommendedModels': {'gemini': 'gemini-4-hydrogen-low', 'claude_gpt': 'claude-sonnet-5-5-low'},
+            'configuredModels': {'gemini': model} if model else {},
+            'modelsUpdatedAt': '2026-12-02T03:00:00Z',
+        }))
+    """.write(to: source.appendingPathComponent("menu_backend.py"), atomically: true, encoding: .utf8)
+
+    let wakeModels = MenuApp(preferences: testPreferences)
+    wakeModels.snapshot = try JSONDecoder().decode(Snapshot.self, from: Data(sample.utf8))
+    wakeModels.snapshot.effectiveCodexWakeModel = "gpt-6-luna"
+    wakeModels.snapshot.effectiveCodexWakeReasoningEffort = "low"
+    wakeModels.root = root.path
+    wakeModels.python = "/usr/bin/python3"
+    wakeModels.refreshing = true
+    wakeModels.publishPopover()
+    wakeModels.panelModel.open(.wakeSettings)
+    assert(wakeModels.panelModel.data.codexWakeModelLabel == "自动最轻 (gpt-6-luna)")
+    assert(wakeModels.panelModel.data.codexWakeEffortLabel == "最低 (low)")
+
+    wakeModels.panelModel.onAction(.setCodexWakeModel("gpt-6.2-sol", "high"))
+    waitForPopover { !wakeModels.panelModel.data.updatingCodexWakeModel }
+    assert(wakeModels.panelModel.data.codexWakeModelLabel == "gpt-6.2-sol")
+    assert(wakeModels.panelModel.data.codexWakeEffortLabel == "high")
+
+    wakeModels.panelModel.onAction(.setCodexWakeModel(nil, nil))
+    waitForPopover { !wakeModels.panelModel.data.updatingCodexWakeModel }
+    assert(wakeModels.panelModel.data.codexWakeModelLabel == "自动最轻 (gpt-6-luna)")
+
+    wakeModels.panelModel.onAction(.refreshAntigravityWakeModels)
+    waitForPopover { !wakeModels.panelModel.data.refreshingAntigravityWakeModels }
+    assert(wakeModels.panelModel.data.antigravityWakeModelLabel(for: .gemini) == "自动最轻 (gemini-4-hydrogen-low)")
+
+    wakeModels.panelModel.onAction(.setAntigravityWakeModel(.gemini, "gemini-4-carbon-low"))
+    waitForPopover { wakeModels.panelModel.data.updatingAntigravityWake == nil }
+    assert(wakeModels.panelModel.data.antigravityWakeModelLabel(for: .gemini) == "gemini-4-carbon-low")
+
+    wakeModels.panelModel.onAction(.setAntigravityWakeModel(.gemini, nil))
+    waitForPopover { wakeModels.panelModel.data.updatingAntigravityWake == nil }
+    assert(wakeModels.panelModel.data.antigravityWakeModelLabel(for: .gemini) == "自动最轻 (gemini-4-hydrogen-low)")
+
+    let modelCommands = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map {
+        try JSONDecoder().decode([String].self, from: Data($0.utf8))
+    }
+    assert(modelCommands == [
+        ["codex-wake-model", "--model=gpt-6.2-sol", "--effort=high"],
+        ["codex-wake-model", "--model=", "--effort="],
+        ["agy-wake-models"],
+        ["agy-wake-model", "--account-id", "current", "--pool", "gemini", "--model=gemini-4-carbon-low"],
+        ["agy-wake-model", "--account-id", "current", "--pool", "gemini", "--model="],
+    ])
+}
+print("Wake model selection checks passed: lightweight defaults, overrides, and CLI round-trips.")
+
 // Starting a probe while Outlook is selected and changing the selection while
 // it is in flight uses the same independent monitor and the same request.
 var emeraldClock = ISO8601DateFormatter().date(from: "2026-11-25T01:00:00Z")!
@@ -1814,9 +1946,9 @@ emeraldClock += 300
 emeraldProbe.poll()
 assert(emeraldReplies.count == 2)
 emeraldReplies[1](.init(outcome: .connection, httpStatus: nil))
-assert(emeraldProbe.snapshot().phase == .failed && emeraldMenu.snapshot.currentName == "b")
+assert(emeraldProbe.snapshot().phase == .detecting && emeraldProbe.snapshot().isConfirming && emeraldMenu.snapshot.currentName == "b")
 emeraldMenu.snapshot.currentName = "a"
-assert(emeraldProbe.snapshot().phase == .failed)
+assert(emeraldProbe.snapshot().phase == .detecting && emeraldProbe.snapshot().isConfirming)
 emeraldClock += 300
 emeraldProbe.poll()
 emeraldReplies[2](.init(outcome: .completed, httpStatus: 200))
@@ -1834,10 +1966,11 @@ assertLimitArcStatusItem(emeraldMenu)
 emeraldReplies[3](.init(outcome: .connection, httpStatus: nil))
 assertLimitArcStatusItem(emeraldMenu)
 
-assert(emeraldMenu.panelModel.data.emerald.health?.phase == .failed)
+assert(emeraldMenu.panelModel.data.emerald.health?.phase == .detecting)
+assert(emeraldMenu.panelModel.data.emerald.health?.isConfirming == true)
 assert(emeraldMenu.panelModel.data.emerald.health?.checkedAt == emeraldClock)
 assert(emeraldMenu.panelModel.data.emerald.health?.outageStartedAt == nil)
-assert(emeraldMenu.panelModel.data.emerald.inlineStatus(now: emeraldClock) == "已断连")
+assert(emeraldMenu.panelModel.data.emerald.inlineStatus(now: emeraldClock) == "复检中…")
 assert(emeraldMenu.statisticsWindow == nil)
 do {
     let fixture = PopoverFixture(host: emeraldMenu.panelHost)
@@ -1982,6 +2115,9 @@ do {
     let other = APIConnection(name: "other-route", host: "second.example", displayName: "Second")
     var renamed = legacy
     renamed.displayName = "Team gateway"
+    renamed.probeModel = "gpt-6.1-terra"
+    renamed.probeReasoningEffort = "low"
+    renamed.availableProbeModels = [APIProbeModelOption(id: "gpt-6.1-terra", reasoningLevels: ["none", "low", "medium"])]
     var replacement = other
     replacement.displayName = "Emerald"
     var clock = Date()
@@ -2013,6 +2149,8 @@ do {
     assert(preferences.string(forKey: key) == legacy.name, "An unavailable registry does not clear the preference")
     app.snapshot.apiConnections = [renamed, replacement]
     assert(manager.monitoredRouteID == legacy.name && monitor.routeName == legacy.name)
+    assert(manager.monitoredProbeModel == "gpt-6.1-terra" && manager.monitoredProbeEffort == "low")
+    assert(manager.monitoredProbeModelOptions == renamed.availableProbeModels)
     assert(app.panelModel.data.emerald.connection?.title == renamed.title)
     assert(DesktopCardSnapshot(popover: app.panelModel.data).monitoredRoute?.title == renamed.title)
     assert(replies.isEmpty, "The default does not send generation requests even with a selected monitor")

@@ -41,36 +41,41 @@ func checkEmeraldHistory() throws {
     for category: APIResponseObservation.Event.Outcome in [.access,.limited,.configuration,.requestError] {
         advance(300); reply(category); advance(8); assert(replies.isEmpty)
     }
+    // Verify 5xx / 504 / stream / dns / tls also count as outages and manual checks during outages do not duplicate disconnections.
+    advance(300); reply(.upstreamError); advance(8); reply(.gatewayTimeout)
+    assert(total() == 3)
+    now += 60; monitor.checkNow(); reply(.timeout)
+    assert(total() == 3, "Manual check during an active outage must not increment disconnections")
     advance(300); reply(.completed); advance(300); reply(.connection); advance(8); reply(.timeout)
-    assert(total(1) == 2 && total() == 3)
+    assert(total(1) == 3 && total() == 4)
     // Close and reopen the actual SQLite database while an incident is active.
     monitor.stop(); now += 7200
     history = EmeraldHistory(url: url)
     monitor = EmeraldHealthMonitor(history: history, now: { now })
-    start(); reply(.connection); advance(8); reply(.timeout); advance(300); reply(.completed)
-    assert(total() == 4 && report().cells.map(\.recoveredCount).reduce(0,+) == 1)
+    start(); reply(.dns); advance(8); reply(.stream); advance(300); reply(.completed)
+    assert(total() == 5 && report().cells.map(\.recoveredCount).reduce(0,+) == 2)
     assert(report().cells.map(\.unknownStarts).reduce(0,+) == 1)
     let covered = report().cells.map(\.observedSeconds).reduce(0,+)
     advance(300) // Suspend with a callback in flight.
     monitor.willSleep(); now += 9000; reply(.connection); monitor.poll(); assert(replies.isEmpty)
     monitor.didWake(); advance(24); monitor.checkNow(); assert(replies.isEmpty)
     advance(1); reply(.timeout); advance(8); reply(.completed)
-    assert(total() == 4 && report().cells.map(\.observedSeconds).reduce(0,+) == covered + 8)
+    assert(total() == 5 && report().cells.map(\.observedSeconds).reduce(0,+) == covered + 8)
     // A week without observations can't add monitored hours. The same local hour in
     // another observed week must count as a distinct recurring week.
     now = before.addingTimeInterval(7 * 86400); monitor.poll(); reply(.completed)
-    advance(300); reply(.timeout); advance(8); reply(.connection); advance(300); reply(.completed)
+    advance(300); reply(.tls); advance(8); reply(.connection); advance(300); reply(.completed)
     let recurring = report().cells[6*24+23]
     assert(recurring.count == 2 && recurring.affectedWeeks.count == 2 && recurring.observedWeeks.count == 2)
     assert(recurring.rate == Double(recurring.count) * 360_000 / recurring.observedSeconds)
     assert(report().bars(hourly: false).map(\.count).reduce(0,+) == report().bars(hourly: true).map(\.count).reduce(0,+))
     assert(report().bars(hourly: false).map(\.successCount).reduce(0,+) == report().bars(hourly: true).map(\.successCount).reduce(0,+))
-    assert(report(4).cells.map(\.count).reduce(0,+) == 5)
+    assert(report(4).cells.map(\.count).reduce(0,+) == 6)
     let successesBeforeDisable = report(12).cells.map(\.successCount).reduce(0,+)
     monitor.setEnabled(false); now += 600; monitor.checkNow(); reply(.connection); advance(8); assert(replies.isEmpty)
     now += 120; monitor.checkNow(); reply(.completed)
     assert(report(12).cells.map(\.successCount).reduce(0,+) == successesBeforeDisable)
-    now += 40 * 86400; assert(total(4) == 0 && total(12) == 5)
+    now += 40 * 86400; assert(total(4) == 0 && total(12) == 6)
     monitor.stop()
     var db: OpaquePointer?
     assert(sqlite3_open_v2(url.path,&db,SQLITE_OPEN_READONLY,nil) == SQLITE_OK)
@@ -85,8 +90,8 @@ func checkEmeraldHistory() throws {
     assert(sqlCount("SELECT count(*) FROM incidents WHERE start_utc IS NULL") == 1)
     assert(sqlCount("SELECT count(*) FROM incidents WHERE interrupted=1 AND recovered_utc IS NULL") == 1)
     assert(sqlCount("SELECT count(*) FROM gaps WHERE reason='sleep' AND end_utc-start_utc=9025") == 1)
-    assert(sqlCount("SELECT count(*) FROM probes WHERE source='manual'") == 2)
-    assert(sqlCount("SELECT count(*) FROM disconnections") == 5)
+    assert(sqlCount("SELECT count(*) FROM probes WHERE source='manual'") == 3)
+    assert(sqlCount("SELECT count(*) FROM disconnections") == 6)
 
     // Verify one-time backfill from legacy DBs that only recorded probes and coverage.
     let legacyURL = directory.appendingPathComponent("legacy.sqlite3")

@@ -95,6 +95,35 @@ def saved_model(url, *, home=None):
         return None
 
 
+def available_models(url, *, home=None):
+    """List saved models and supported reasoning efforts for this exact endpoint."""
+    home = (home or Path.home()).absolute()
+    try:
+        profile = _saved_profile(home / '.cc-switch/cc-switch.db', _normalize_url(url)[0])
+        if not profile:
+            return []
+        fields, models = profile
+        options = []
+        seen = set()
+        if isinstance(models, list):
+            for row in models:
+                if not isinstance(row, dict):
+                    continue
+                slug = row.get('model')
+                if not isinstance(slug, str) or not slug or slug in seen:
+                    continue
+                raw_levels = row.get('reasoningLevels')
+                levels = [lv for lv in raw_levels if isinstance(lv, str) and lv] if isinstance(raw_levels, list) else []
+                options.append({'id': slug, 'reasoningLevels': levels})
+                seen.add(slug)
+        default_model = fields.get('model')
+        if isinstance(default_model, str) and default_model and default_model not in seen:
+            options.insert(0, {'id': default_model, 'reasoningLevels': []})
+        return options
+    except (OSError, ValueError, sqlite3.Error):
+        return []
+
+
 def find(url, *, home=None, codex_home=None):
     """Return the matching default model and native catalog, if both are available."""
     home = (home or Path.home()).absolute()

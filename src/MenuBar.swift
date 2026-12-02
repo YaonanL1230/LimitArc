@@ -71,6 +71,8 @@ final class MenuApp: NSObject, NSApplicationDelegate {
     var quotaRefreshError: String?
     var waking = false
     var updatingSchedule = false
+    var updatingCodexWakeModel = false
+    var refreshingAgyWakeModels = false
     var authorizing = false
     var updatingLogin = false
     var updatingAccount = false
@@ -215,7 +217,15 @@ final class MenuApp: NSObject, NSApplicationDelegate {
             guard let self, let account = selection.account(in: self.snapshot) else { return nil }
             return self.bankedResetDetails(for: account)
         }
-        apiHealthMonitor.onChange = { [weak self] in self?.updateAPIHealthUI() }
+        apiHealthMonitor.onChange = { [weak self] in
+            guard let self else { return }
+            if let connection = self.monitoredConnection,
+               self.emeraldHealthMonitor.isStarted,
+               self.emeraldHealthMonitor.enabled {
+                self.emeraldHealthMonitor.observePassive(self.apiHealthMonitor.snapshot(for: connection.name))
+            }
+            self.updateAPIHealthUI()
+        }
         self.emeraldHealthMonitor.onChange = { [weak self] in self?.updateAPIHealthUI() }
         providerStatusMonitor.onChange = { [weak self] in self?.publishPopover() }
     }
@@ -625,7 +635,9 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         data.antigravityActionStatus = agyActionStatus ?? agyFeedbackMessage
         data.savingSchedule = updatingSchedule
         data.updatingCodexWake = updatingAccountName
+        data.updatingCodexWakeModel = updatingCodexWakeModel
         data.updatingAntigravityWake = updatingAgyWakeKey
+        data.refreshingAntigravityWakeModels = refreshingAgyWakeModels
         data.codexWakeFeedback = accountFeedback
         data.antigravityWakeFeedback = agyWakeFeedback
         data.readingDetails = readingDetails
@@ -701,10 +713,16 @@ final class MenuApp: NSObject, NSApplicationDelegate {
             readExecutionDetails(time: time, service: service)
         case .toggleCodexWake(let name, let enabled):
             toggleChatGPTAccountWake(name, enabled: enabled)
+        case .setCodexWakeModel(let model, let effort):
+            updateCodexWakeModel(model: model, effort: effort)
         case .toggleAntigravityWake(let enabled):
             toggleAntigravityAccountWake(enabled: enabled)
         case .togglePoolWake(let pool, let enabled):
             toggleAntigravityPoolWake(pool: pool.wakeKey, enabled: enabled)
+        case .setAntigravityWakeModel(let pool, let model):
+            setAntigravityWakeModel(pool: pool.wakeKey, model: model)
+        case .refreshAntigravityWakeModels:
+            refreshAntigravityWakeModels()
         case .dismissSwitchRecommendation(let key):
             dismissedSwitchRecommendations.insert(key)
             publishPopover()
@@ -766,7 +784,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         let passive = apiHealthMonitor.snapshot(for: connection.name)
         guard emeraldHealthMonitor.isStarted, monitoredConnection?.name == connection.name else { return passive }
         let monitored = emeraldHealthMonitor.snapshot()
-        return monitored.phase == .unverified && passive.phase != .unverified ? passive : monitored
+        return APIHealthFusion.combine(active: monitored, passive: passive, now: emeraldHealthMonitor.observationTime)
     }
 
     private func refreshEmeraldWeek() {

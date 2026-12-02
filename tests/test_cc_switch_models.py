@@ -88,3 +88,11 @@ base_url = "{url}"
         # Duplicate rows with identical model configuration still resolve cleanly.
         self.save_provider()
         self.assertEqual(cc_switch_models.saved_model(url, home=self.home), ('test-model', []))
+
+    def test_available_models_lists_catalog_and_reasoning_levels(self):
+        self.save_provider()
+        url = 'https://api.example.test/private/v1'
+        self.assertEqual(cc_switch_models.available_models(url, home=self.home), [
+            {'id': 'test-model', 'reasoningLevels': []},
+        ])
+        self.assertEqual(cc_switch_models.available_models('https://missing.example/v1', home=self.home), [])

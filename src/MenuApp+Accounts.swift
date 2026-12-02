@@ -171,6 +171,71 @@ extension MenuApp {
         }
     }
 
+    func updateCodexWakeModel(model: String?, effort: String?) {
+        guard !updatingCodexWakeModel else { return }
+        updatingCodexWakeModel = true
+        publishPopover()
+        backend("codex-wake-model", arguments: ["--model=\(model ?? "")", "--effort=\(effort ?? "")"]) { code, output in
+            self.updatingCodexWakeModel = false
+            if code == 0, let data = output.data(using: .utf8),
+               let updated = try? JSONDecoder().decode(CodexWakeModelUpdate.self, from: data) {
+                self.snapshot.codexWakeModel = updated.codexWakeModel
+                self.snapshot.codexWakeReasoningEffort = updated.codexWakeReasoningEffort
+                self.snapshot.effectiveCodexWakeModel = updated.effectiveCodexWakeModel
+                self.snapshot.effectiveCodexWakeReasoningEffort = updated.effectiveCodexWakeReasoningEffort
+                self.snapshot.recommendedCodexWakeModel = updated.recommendedCodexWakeModel
+                self.snapshot.recommendedCodexWakeReasoningEffort = updated.recommendedCodexWakeReasoningEffort
+                if let models = updated.codexWakeModels {
+                    self.snapshot.codexWakeModels = models
+                }
+            } else {
+                self.reportOperationIssue("Codex 唤醒模型未保存", details: output.isEmpty ? "请重新打开面板后重试。" : output)
+            }
+            self.publishPopover()
+        }
+    }
+
+    func setAntigravityWakeModel(pool: String, model: String?) {
+        let accountID = AntigravityQuotaSnapshot.currentAccountID
+        guard updatingAgyWakeKey == nil, !agyActionBusy else { return }
+        updatingAgyWakeKey = "\(accountID):\(pool):model"
+        publishPopover()
+        backend("agy-wake-model", arguments: ["--account-id", accountID, "--pool", pool, "--model=\(model ?? "")"]) { code, output in
+            self.updatingAgyWakeKey = nil
+            if code == 0, let data = output.data(using: .utf8),
+               let updated = try? JSONDecoder().decode(AntigravityWakeSnapshot.self, from: data) {
+                self.snapshot.agyWake = updated
+                let poolTitle = pool == "gemini" ? "Gemini" : "Claude / GPT"
+                self.agyWakeFeedback = model?.isEmpty == false
+                    ? "已设置 \(poolTitle) 唤醒模型：\(model!)"
+                    : "已恢复 \(poolTitle) 默认最轻模型"
+            } else {
+                self.agyWakeFeedback = "模型保存失败，已恢复原状态"
+                self.reportOperationIssue("Antigravity 唤醒模型未保存", details: output.isEmpty ? "请重新打开面板后重试。" : output)
+            }
+            self.publishPopover()
+            self.syncAccountManagerModel()
+        }
+    }
+
+    func refreshAntigravityWakeModels() {
+        guard !refreshingAgyWakeModels, !agyActionBusy else { return }
+        refreshingAgyWakeModels = true
+        publishPopover()
+        backend("agy-wake-models") { code, output in
+            self.refreshingAgyWakeModels = false
+            if code == 0, let data = output.data(using: .utf8),
+               let updated = try? JSONDecoder().decode(AntigravityWakeSnapshot.self, from: data) {
+                self.snapshot.agyWake = updated
+                self.agyWakeFeedback = "已刷新 Antigravity 可用模型列表"
+            } else {
+                self.reportOperationIssue("无法刷新 Antigravity 模型列表", details: output.isEmpty ? "请确认 agy CLI 可用后重试。" : output)
+            }
+            self.publishPopover()
+            self.syncAccountManagerModel()
+        }
+    }
+
     @objc func openAntigravityDesktop() {
         dismissPanel()
         Task { @MainActor in
@@ -767,6 +832,12 @@ extension MenuApp {
             model.onRemoveAPI = { [weak self] name in self?.removeAPIConnection(name, fromManager: true) }
             model.onSelectMonitoredRoute = { [weak self] id in self?.selectMonitoredRoute(id) }
             model.onSetMonitoredRouteAutomaticChecks = { [weak self] enabled in self?.setMonitoredRouteAutomaticChecks(enabled) }
+            model.onSetMonitoredProbeConfig = { [weak self] probeModel, effort in
+                self?.setMonitoredProbeConfig(model: probeModel, effort: effort)
+            }
+            model.onPromptCustomProbeModel = { [weak self] in
+                self?.promptCustomMonitoredProbeModel()
+            }
             model.onOpenMainPanel = { [weak self] in
                 self?.accountManagerWindow?.orderOut(nil)
                 self?.show()
@@ -881,6 +952,9 @@ extension MenuApp {
 
         model.monitoredRouteID = monitoredConnection?.name ?? ""
         model.monitoredRouteAutomaticChecks = emeraldHealthMonitor.enabled
+        model.monitoredProbeModel = monitoredConnection?.probeModel ?? ""
+        model.monitoredProbeEffort = monitoredConnection?.probeReasoningEffort ?? ""
+        model.monitoredProbeModelOptions = monitoredConnection?.availableProbeModels ?? []
         model.apiItems = connections.map { connection in
             let isCurrent = snapshot.currentIsAPI == true && snapshot.currentName == connection.name
             let presentation = apiHealthPresentation(for: connection)
@@ -1054,12 +1128,54 @@ extension MenuApp {
 
     private func updateAPIConnection(_ connection: APIConnection) {
         guard var connections = snapshot.apiConnections else { refresh(); return }
+        var updated = connection
         if let index = connections.firstIndex(where: { $0.name == connection.name }) {
-            connections[index] = connection
+            if updated.availableProbeModels == nil {
+                updated.availableProbeModels = connections[index].availableProbeModels
+            }
+            connections[index] = updated
         } else {
-            connections.append(connection)
+            connections.append(updated)
         }
         snapshot.apiConnections = connections
+    }
+
+    func setMonitoredProbeConfig(model probeModel: String, effort: String) {
+        guard let connection = monitoredConnection else { return }
+        backend("api-probe-config", arguments: [
+            "--account", connection.name,
+            "--probe-model=" + probeModel,
+            "--probe-effort=" + effort,
+        ]) { code, output in
+            guard code == 0, let updated = try? JSONDecoder().decode(APIConnection.self, from: Data(output.utf8)) else {
+                self.showAccountError("检测模型设置未保存", details: code == 0 ? "无法确认保存结果。" : output, fromManager: true)
+                return
+            }
+            self.identityGeneration += 1
+            self.updateAPIConnection(updated)
+            self.render()
+            self.syncAccountManagerModel()
+        }
+    }
+
+    func promptCustomMonitoredProbeModel() {
+        guard let connection = monitoredConnection else { return }
+        guard let newValue = AppBrand.promptSingleLineText(
+            title: "自定义检测模型",
+            informative: "仅用于“\(connection.title)”的健康检测，不修改 Codex 默认模型。留空则跟随默认模型。",
+            initialValue: connection.probeModel ?? "",
+            placeholder: "例如 gpt-6.1-terra",
+            accessibilityLabel: "自定义检测模型"
+        ) else {
+            restoreCallerWindow(fromManager: true)
+            return
+        }
+        let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let levels = connection.availableProbeModels?.first(where: { $0.id == trimmed })?.reasoningLevels ?? []
+        let currentEffort = connection.probeReasoningEffort ?? ""
+        let nextEffort = (levels.isEmpty || currentEffort.isEmpty || levels.contains(currentEffort)) ? currentEffort : ""
+        setMonitoredProbeConfig(model: trimmed, effort: nextEffort)
+        restoreCallerWindow(fromManager: true)
     }
 
 

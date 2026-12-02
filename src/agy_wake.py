@@ -11,8 +11,10 @@ import plistlib
 from app_identifiers import BUNDLE_ID
 import random
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
 import tempfile
 import time
 import uuid
@@ -26,6 +28,7 @@ from runtime import (
 
 DATABASE = '.local/state/agy-runs.sqlite3'
 PREFS = '.local/state/agy-wake-prefs.json'
+MODELS_CACHE = '.local/state/agy-models-cache.json'
 RUNS = 'work/agy-runs'
 TARGET_TIMEOUT = 210
 MAX_ACCOUNTS = 1
@@ -37,10 +40,12 @@ SCHEDULED_POOL_JITTER_SECONDS = (4.0, 12.0)
 JITTER_DEADLINE_RESERVE_SECONDS = 60.0
 
 DEFAULT_MODELS = {
-    'gemini': 'gemini-3.8-flash-medium',
-    'claude_gpt': 'gpt-oss-120b-medium',
+    'gemini': 'gemini-4-hydrogen-low',
+    'claude_gpt': 'claude-sonnet-5-5-low',
 }
 POOL_ORDER = ('gemini', 'claude_gpt')
+_MODEL_SLUG_RE = re.compile(r'[a-z][a-z0-9.-]{0,79}')
+_ANSI_RE = re.compile(r'\x1b\[[0-9;]*m')
 POOL_TITLES = {
     'gemini': 'Gemini',
     'claude_gpt': 'Claude / GPT',
@@ -526,14 +531,250 @@ def _write_prefs(root, data):
     atomic_write(root / PREFS, (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode())
 
 
+def pool_for_model(slug):
+    cleaned = str(slug or '').strip()
+    if not _MODEL_SLUG_RE.fullmatch(cleaned):
+        return None
+    if cleaned.startswith('gemini-') and 'orchestrator' not in cleaned:
+        return 'gemini'
+    if cleaned.startswith(('claude-', 'gpt-')):
+        return 'claude_gpt'
+    return None
+
+
+def parse_models_output(text):
+    models = []
+    seen = set()
+    for raw_line in str(text or '').splitlines():
+        line = _ANSI_RE.sub('', raw_line).strip()
+        if not line or line.lower().startswith('fetching '):
+            continue
+        if '\t' in line:
+            parts = [part.strip() for part in line.split('\t', 1)]
+        else:
+            parts = re.split(r'\s{2,}', line, maxsplit=1)
+        if not parts:
+            continue
+        slug = parts[0].strip()
+        if slug in seen:
+            continue
+        pool = pool_for_model(slug)
+        if pool is None:
+            continue
+        label = (parts[1].strip() if len(parts) > 1 else '') or slug
+        seen.add(slug)
+        models.append({'slug': slug, 'label': label, 'pool': pool})
+    return models
+
+
+def lightest_model(models, pool):
+    candidates = [
+        (index, item)
+        for index, item in enumerate(models or ())
+        if isinstance(item, dict) and (item.get('pool') or pool_for_model(item.get('slug'))) == pool
+    ]
+    if not candidates:
+        return None
+
+    def rank(entry):
+        index, item = entry
+        slug = str(item.get('slug') or '').lower()
+        label = str(item.get('label') or '').lower()
+        tokens = set(re.split(r'[-_.\s]+', slug))
+        if tokens & {'hydrogen', 'flash', 'lite', 'mini', 'nano', 'haiku', 'spark', 'small'}:
+            model_tier = 0
+        elif tokens & {'carbon', 'sonnet', 'oss', 'balanced'}:
+            model_tier = 1
+        elif tokens & {'neon', 'argon', 'opus', 'ultra', 'pro'}:
+            model_tier = 3
+        else:
+            model_tier = 2
+        if tokens & {'minimal', 'none', 'low'}:
+            effort_rank = 0
+        elif 'medium' in tokens:
+            effort_rank = 1
+        elif 'high' in tokens:
+            effort_rank = 3
+        elif tokens & {'xhigh', 'max', 'ultra'}:
+            effort_rank = 4
+        else:
+            effort_rank = 2
+        legacy = 1 if ('legacy' in label or 'gemini-3.' in slug) else 0
+        return (model_tier, effort_rank, legacy, index)
+
+    _, picked = min(candidates, key=rank)
+    return picked.get('slug')
+
+
+def _read_models_cache(root):
+    path = root / MODELS_CACHE
+    if not path.is_file():
+        return {'updatedAt': None, 'models': []}
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {'updatedAt': None, 'models': []}
+    if not isinstance(payload, dict):
+        return {'updatedAt': None, 'models': []}
+    raw_models = payload.get('models') if isinstance(payload.get('models'), list) else []
+    models = []
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        slug = str(item.get('slug') or '').strip()
+        pool = item.get('pool') or pool_for_model(slug)
+        if pool not in POOL_ORDER or not _MODEL_SLUG_RE.fullmatch(slug):
+            continue
+        models.append({
+            'slug': slug,
+            'label': str(item.get('label') or slug).strip(),
+            'pool': pool,
+        })
+    updated_at = payload.get('updatedAt')
+    return {
+        'updatedAt': updated_at if isinstance(updated_at, str) and updated_at else None,
+        'models': models,
+    }
+
+
+def cached_models(root):
+    return _read_models_cache(root)['models']
+
+
+def recommended_models(root, models=None):
+    source = cached_models(root) if models is None else models
+    return {pool: lightest_model(source, pool) or DEFAULT_MODELS[pool] for pool in POOL_ORDER}
+
+
+def _resolve_agy_binary(agy_bin='agy'):
+    if os.path.isabs(agy_bin) or '/' in str(agy_bin):
+        path = Path(agy_bin).expanduser()
+        return str(path) if os.access(path, os.X_OK) else None
+    found = shutil.which(agy_bin)
+    if found:
+        return found
+    for candidate in (Path('/opt/homebrew/bin/agy'), Path('/usr/local/bin/agy'), Path.home() / '.local/bin/agy'):
+        if os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def refresh_models_cache(root, agy_bin='agy', timeout=30):
+    resolved = _resolve_agy_binary(agy_bin)
+    if not resolved:
+        raise FileNotFoundError('未找到 Antigravity CLI（agy）。')
+    proc = subprocess.run([resolved, 'models'], capture_output=True, text=True, timeout=timeout, check=False)
+    output = proc.stdout or proc.stderr or ''
+    models = parse_models_output(output)
+    if proc.returncode != 0 or not models:
+        detail = (proc.stderr or proc.stdout or '').strip() or f'exit {proc.returncode}'
+        raise ValueError(f'无法获取 Antigravity 模型列表：{detail}')
+    updated_at = stamp()
+    payload = {'updatedAt': updated_at, 'models': models}
+    atomic_write(root / MODELS_CACHE, (json.dumps(payload, ensure_ascii=False, indent=2) + '\n').encode())
+    return {
+        'updatedAt': updated_at,
+        'models': models,
+        'recommendedModels': recommended_models(root, models=models),
+    }
+
+
 def ui_snapshot(root, cfg, now=None):
     plan = settings(cfg)
+    cache = _read_models_cache(root)
+    prefs = _read_prefs(root)
+    acct_prefs = prefs.get(CURRENT_ACCOUNT_ID) if isinstance(prefs.get(CURRENT_ACCOUNT_ID), dict) else {}
+    saved_models = acct_prefs.get('models') if isinstance(acct_prefs.get('models'), dict) else {}
+    configured = {
+        pool: saved_models[pool]
+        for pool in POOL_ORDER
+        if isinstance(saved_models.get(pool), str) and saved_models[pool]
+    }
     return {
         'enabled': plan.enabled,
         'onlySlot': plan.only_slot or None,
         'targets': [{'accountID': t.account_id, 'pool': t.pool, 'model': t.model} for t in plan.targets],
         'today': today_status(root, cfg, now=now),
+        'models': cache['models'],
+        'recommendedModels': recommended_models(root, models=cache['models']),
+        'configuredModels': configured,
+        'modelsUpdatedAt': cache['updatedAt'],
     }
+
+
+def _resolved_saved_models(root, plan, acct_prefs, recommended, account_id):
+    raw_saved = acct_prefs.get('models') if isinstance(acct_prefs.get('models'), dict) else {}
+    saved_models = {
+        pool: raw_saved[pool]
+        for pool in POOL_ORDER
+        if isinstance(raw_saved.get(pool), str) and raw_saved[pool]
+    }
+    existing = {(t.account_id, t.pool): t.model for t in plan.targets}
+    for pool in POOL_ORDER:
+        if pool not in saved_models and (account_id, pool) in existing:
+            if existing[(account_id, pool)] != recommended[pool]:
+                saved_models[pool] = existing[(account_id, pool)]
+    return saved_models
+
+
+def set_pool_model(root, pool, model=None, account_id=CURRENT_ACCOUNT_ID):
+    if pool not in POOL_ORDER:
+        raise ValueError('无效的模型池名称。')
+    if account_id is None:
+        account_id = CURRENT_ACCOUNT_ID
+    if not isinstance(account_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', account_id):
+        raise ValueError('无效的 Antigravity 标识。')
+    account_id = CURRENT_ACCOUNT_ID
+
+    cleaned_model = str(model).strip() if model is not None else ''
+    if cleaned_model:
+        detected_pool = pool_for_model(cleaned_model)
+        if detected_pool != pool:
+            raise ValueError(f'模型 {cleaned_model} 不属于 {pool} 模型池。')
+    else:
+        cleaned_model = None
+
+    import power_schedule
+    import wake
+
+    with locked(root / '.local/state/config.lock'):
+        local_path = root / 'config/local.json'
+        local = json.loads(local_path.read_text()) if local_path.exists() else {}
+        cfg = wake.config()
+        try:
+            plan = settings(cfg)
+        except ValueError:
+            plan = Settings(False, (), '')
+        prefs = _read_prefs(root)
+        acct_prefs = prefs.get(account_id) if isinstance(prefs.get(account_id), dict) else {}
+        recommended = recommended_models(root)
+        saved_models = _resolved_saved_models(root, plan, acct_prefs, recommended, account_id)
+        saved_pools = [p for p in (acct_prefs.get('pools') or []) if p in POOL_ORDER]
+
+        if cleaned_model is not None:
+            saved_models[pool] = cleaned_model
+        else:
+            saved_models.pop(pool, None)
+
+        effective_model = saved_models.get(pool) or recommended[pool]
+        if plan.targets:
+            updated_targets = []
+            for t in plan.targets:
+                target_model = effective_model if (t.account_id == account_id and t.pool == pool) else t.model
+                updated_targets.append({'account_id': t.account_id, 'pool': t.pool, 'model': target_model})
+            updated_agy = {'enabled': plan.enabled, 'targets': updated_targets}
+            if plan.only_slot:
+                updated_agy['only_slot'] = plan.only_slot
+            settings({'agy_wake': updated_agy})
+            local['agy_wake'] = updated_agy
+            wake.atomic_write(local_path, (json.dumps(local, indent=2) + '\n').encode())
+
+        prefs[account_id] = {'pools': saved_pools or ['gemini'], 'models': saved_models}
+        _write_prefs(root, prefs)
+
+    fresh_cfg = wake.config()
+    power_schedule.sync(fresh_cfg, backoff_seconds=3600)
+    return ui_snapshot(root, fresh_cfg)
 
 
 def set_wake_toggle(root, account_id=CURRENT_ACCOUNT_ID, enabled=True, pool=None):
@@ -558,13 +799,9 @@ def set_wake_toggle(root, account_id=CURRENT_ACCOUNT_ID, enabled=True, pool=None
             plan = Settings(False, (), '')
         prefs = _read_prefs(root)
         acct_prefs = prefs.get(account_id) if isinstance(prefs.get(account_id), dict) else {}
-        saved_models = acct_prefs.get('models') if isinstance(acct_prefs.get('models'), dict) else {}
+        recommended = recommended_models(root)
+        saved_models = _resolved_saved_models(root, plan, acct_prefs, recommended, account_id)
         saved_pools = [p for p in (acct_prefs.get('pools') or []) if p in POOL_ORDER]
-
-        existing = {(t.account_id, t.pool): t.model for t in plan.targets}
-        for p in POOL_ORDER:
-            if (account_id, p) in existing:
-                saved_models[p] = existing[(account_id, p)]
 
         current_pools = [t.pool for t in plan.targets if t.account_id == account_id]
 
@@ -582,7 +819,7 @@ def set_wake_toggle(root, account_id=CURRENT_ACCOUNT_ID, enabled=True, pool=None
                 next_pools = []
 
         merged_targets = [
-            {'account_id': account_id, 'pool': p, 'model': saved_models.get(p) or DEFAULT_MODELS[p]}
+            {'account_id': account_id, 'pool': p, 'model': saved_models.get(p) or recommended[p]}
             for p in POOL_ORDER if p in next_pools
         ]
         updated_agy = {

@@ -644,7 +644,9 @@ def fresh_wake_quota(cfg, account):
 def wake_action_preview(time=None):
     cfg = wake.config()
     title = time + (' 早间唤醒' if time < '10:00' else ' 午间唤醒' if time < '15:00' else ' 定时唤醒') if time else '手动运行唤醒'
-    details = ['只对满足条件的账户发送最小 Codex 请求；请求成功与额度窗口变化分别核验。']
+    effective_model, effective_effort = wake.resolve_wake_model(cfg)
+    model_note = f'模型 {effective_model or "CLI 默认"} · 推理 {effective_effort}'
+    details = [f'只对满足条件的账户发送最小 Codex 请求（{model_note}）；请求成功与额度窗口变化分别核验。']
     checks = []
     show_action = time is None
     token = ''
@@ -755,6 +757,65 @@ def wake_records():
     return '\n\n'.join(parts)
 
 
+def connection_probe_models(connection):
+    models = cc_switch_models.available_models(connection['url'])
+    if not models:
+        models = emerald_health._saved_api_catalog_models(wake.ROOT, connection['name'])
+    if not models:
+        fallback = emerald_health._codex_config_model(connection['url'])
+        if fallback:
+            models = [{'id': fallback[0], 'reasoningLevels': list(fallback[1])}]
+    return models
+
+
+def codex_wake_model_summary(cfg):
+    models = wake.available_codex_models(cfg=cfg)
+    effective_model, effective_effort = wake.resolve_wake_model(cfg)
+    recommended_entry = wake.lightest_codex_model(models)
+    recommended_model = recommended_entry['slug'] if recommended_entry else None
+    recommended_effort = wake.lowest_reasoning_effort(recommended_entry)
+    return {
+        'codexWakeModel': cfg.get('codex_wake_model'),
+        'codexWakeReasoningEffort': cfg.get('codex_wake_reasoning_effort'),
+        'effectiveCodexWakeModel': effective_model,
+        'effectiveCodexWakeReasoningEffort': effective_effort,
+        'recommendedCodexWakeModel': recommended_model,
+        'recommendedCodexWakeReasoningEffort': recommended_effort,
+        'codexWakeModels': [
+            {
+                'slug': item['slug'],
+                'displayName': item['displayName'],
+                'description': item['description'],
+                'efforts': item['efforts'],
+                'recommendedEffort': wake.lowest_reasoning_effort(item),
+                'isRecommended': item['slug'] == recommended_model,
+            }
+            for item in models
+        ],
+    }
+
+
+def set_codex_wake_model(model='', effort=''):
+    cleaned_model = str(model or '').strip()
+    cleaned_effort = str(effort or '').strip().lower()
+    if cleaned_effort and cleaned_effort not in wake.VALID_WAKE_REASONING_EFFORTS:
+        raise ValueError(f'不支持的 Codex 推理强度：{cleaned_effort}')
+    with locked(wake.ROOT / '.local/state/config.lock'):
+        local_path = wake.ROOT / 'config/local.json'
+        extra = json.loads(local_path.read_text()) if local_path.exists() else {}
+        if cleaned_model:
+            extra['codex_wake_model'] = cleaned_model
+        else:
+            extra.pop('codex_wake_model', None)
+        if cleaned_effort:
+            extra['codex_wake_reasoning_effort'] = cleaned_effort
+        else:
+            extra.pop('codex_wake_reasoning_effort', None)
+        wake.atomic_write(local_path, (json.dumps(extra, indent=2) + '\n').encode())
+    fresh_cfg = wake.config()
+    return codex_wake_model_summary(fresh_cfg)
+
+
 def status():
     cfg = wake.config()
     banked_resets = BankedResetService(account_info)
@@ -808,6 +869,11 @@ def status():
         card['displayName'] = display_names.get(card['name']) or None
     try:
         connections = api_connections.list_connections(wake.ROOT)
+        for connection in connections:
+            with contextlib.suppress(OSError, ValueError, sqlite3.Error):
+                models = connection_probe_models(connection)
+                if models:
+                    connection['availableProbeModels'] = models
     except (OSError, ValueError):
         # A read failure is not an authoritative empty list for monitor preferences.
         connections = None
@@ -823,6 +889,7 @@ def status():
             'targetTime': cfg['target_time'], 'targetTimezone': cfg['target_timezone'],
             'targetTimes': cfg.get('target_times', [cfg['target_time']]),
             'disabledTargetTimes': cfg.get('disabled_target_times', []),
+            **codex_wake_model_summary(cfg),
             **current_account(display_accounts(cfg))}
 
 
@@ -1034,15 +1101,19 @@ DAEMON_ALLOWED_ACTIONS = frozenset({
 def build_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=[
-        'daemon', 'status', 'api-response-health', 'emerald-check', 'setup', 'add', 'api-add', 'api-rename', 'api-remove',
+        'daemon', 'status', 'api-response-health', 'emerald-check', 'setup', 'add', 'api-add', 'api-rename', 'api-probe-config', 'api-remove',
         'enable', 'login-on', 'login-off', 'account-on', 'account-off', 'account-rename', 'account-remove', 'banked-reset',
         'quota-refresh', 'quota-current', 'account-switch', 'wake-now', 'wake-preview', 'wake-execute',
-        'wake-records', 'schedule-set', 'execution-details', 'usage-stats',
-        'agy-wake-toggle', 'agy-wake-preview', 'agy-wake-execute', 'agy-wake-records', 'agy-execution-details',
+        'wake-records', 'schedule-set', 'codex-wake-model', 'execution-details', 'usage-stats',
+        'agy-wake-toggle', 'agy-wake-model', 'agy-wake-models', 'agy-wake-preview', 'agy-wake-execute', 'agy-wake-records', 'agy-execution-details',
     ])
     parser.add_argument('--account')
     parser.add_argument('--visible-account', action='append', default=[])
     parser.add_argument('--display-name')
+    parser.add_argument('--model')
+    parser.add_argument('--effort')
+    parser.add_argument('--probe-model')
+    parser.add_argument('--probe-effort')
     parser.add_argument('--force', action='store_true')
     parser.add_argument('--time')
     parser.add_argument('--disabled')
@@ -1070,6 +1141,18 @@ def dispatch_action(args):
             agy_wake.set_wake_toggle(wake.ROOT, args.account_id or agy_wake.CURRENT_ACCOUNT_ID, args.enable, args.pool),
             ensure_ascii=False,
         )
+    if args.action == 'agy-wake-model':
+        if not args.pool:
+            raise ValueError('请指定要更新的 Antigravity 模型池。')
+        return json.dumps(
+            agy_wake.set_pool_model(
+                wake.ROOT, args.pool, args.model, args.account_id or agy_wake.CURRENT_ACCOUNT_ID,
+            ),
+            ensure_ascii=False,
+        )
+    if args.action == 'agy-wake-models':
+        agy_wake.refresh_models_cache(wake.ROOT)
+        return json.dumps(agy_wake.ui_snapshot(wake.ROOT, wake.config()), ensure_ascii=False)
     if args.action == 'agy-wake-preview':
         return json.dumps(agy_wake.wake_preview(wake.ROOT, wake.config(), args.time), ensure_ascii=False)
     if args.action == 'agy-wake-execute':
@@ -1110,6 +1193,8 @@ def dispatch_action(args):
         return json.dumps(execute_wake_action(args.time, args.token), ensure_ascii=False)
     if args.action == 'schedule-set':
         return set_wake_time(args.time, args.disabled)
+    if args.action == 'codex-wake-model':
+        return json.dumps(set_codex_wake_model(args.model or '', args.effort or ''), ensure_ascii=False)
     if args.action == 'wake-now':
         return json.dumps(execute_wake_action(None, args.token), ensure_ascii=False)
     if args.action == 'account-switch':
@@ -1134,6 +1219,11 @@ def dispatch_action(args):
         return json.dumps(add_api_connection(sys.stdin.buffer), ensure_ascii=False)
     if args.action == 'api-rename':
         return json.dumps(api_connections.rename(wake.ROOT, args.account, args.display_name), ensure_ascii=False)
+    if args.action == 'api-probe-config':
+        return json.dumps(
+            api_connections.set_probe_config(wake.ROOT, args.account, args.probe_model or '', args.probe_effort or ''),
+            ensure_ascii=False,
+        )
     if args.action == 'api-remove':
         return json.dumps(remove_api_connection(args.account), ensure_ascii=False)
     if args.action in ('login-on', 'login-off'):
