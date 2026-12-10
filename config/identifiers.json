@@ -1,0 +1,4 @@
+{
+  "bundle_id": "com.limitarc.app",
+  "launchd_prefix": "com.limitarc"
+}

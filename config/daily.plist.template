@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>ProgramArguments</key><array><string>__PROJECT__/src/wake.sh</string></array>
+<!-- Interval polling avoids macOS calendar time-zone conversion. -->
+<key>StandardOutPath</key><string>__PROJECT__/work/launcher.log</string>
+<key>StandardErrorPath</key><string>__PROJECT__/work/launcher.log</string>
+</dict></plist>

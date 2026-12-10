@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  headless:
+    name: Headless tests and build
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run Python tests
+        run: python3 -B -m unittest discover -s tests -q
+      - name: Run Swift checks
+        run: |
+          bash tests/check_api_health.sh
+          bash tests/check_modules.sh
+          bash tests/check_antigravity_quota.sh
+      - name: Build the app
+        env:
+          LIMITARC_SIGN_IDENTITY: '-'
+        run: bash src/menu.sh --build-only
