@@ -16,10 +16,12 @@
 
 ---
 
-LimitArc is a native SwiftUI/AppKit macOS utility for switching between **your own** personal and work ChatGPT/Codex accounts (up to 8 isolated profiles), routing custom OpenAI Responses-compatible APIs, and managing your personal/work Google Antigravity accounts (up to 8 profiles) with strictly active-only quota checks via the official `agy` CLI.
+See how much Codex and Google Antigravity quota you have left and when each limit resets. Check the menu bar or expand the desktop card, then switch between your own accounts or a saved API connection.
+
+LimitArc supports up to **8 ChatGPT subscriptions** and **8 Antigravity profiles**. It checks Antigravity quota only for the current login. The app interface is in Simplified Chinese.
 
 > [!NOTE]
-> **Intended scope & UI language:** LimitArc is built strictly for single-user workflow visibility and convenience—not for multi-user credential sharing, account pooling, or automated bulk rotation to bypass provider rate limits. Scheduled wake and active API health probes are **opt-in (off by default)**. The app's UI labels are currently in **Simplified Chinese**.
+> LimitArc is for one person's accounts. Account sharing and automatic rotation to bypass service limits are outside its scope. Scheduled wake and active API checks are off by default. Enabling them can consume quota or API credits.
 
 <div align="center">
   <img src="assets/preview-hero.png" width="840" alt="LimitArc menu bar icon, dual-lens floating orb, 2+2 desktop card, and popover">
@@ -35,6 +37,7 @@ LimitArc is a native SwiftUI/AppKit macOS utility for switching between **your o
 
 - [Requirements](#requirements)
 - [Quick Start](#quick-start)
+- [Quota refresh](#quota-refresh)
 - [Key Features](#key-features)
 - [Privacy, Security & Local Data](#privacy-security--local-data)
 - [Code Signing & Verification](#code-signing--verification)
@@ -76,16 +79,17 @@ Run the installer in the source folder.
 ./src/menu.sh --install
 ```
 
-This builds, signs and launches `/Applications/LimitArc.app`. Click its menu bar icon and open **设置** (`⌘,`). Set up the services you use there.
+The installer builds, signs and launches `/Applications/LimitArc.app`. Click the menu bar icon and open **设置 → 账号与连接** (Settings → Accounts & Connections) with `⌘,`.
 
-- **Codex subscription.** Install the official Codex CLI, choose **添加账号** in the ChatGPT account list, and complete browser sign-in.
-- **Antigravity.** Install `agy` 1.5.22 or later, sign in with the official CLI or Antigravity Desktop, then click **收录当前登录** and press `⌘R` on the Antigravity tab.
-
-You can also ask Codex or Antigravity to clone this repository into a permanent folder, check the requirements above and run `./src/menu.sh --install`.
+| Service | First connection |
+| --- | --- |
+| Codex | Choose **添加账号 → ChatGPT 订阅账号…** and finish signing in through your browser. |
+| Antigravity | Sign in with the official CLI or desktop app. Choose **收录当前登录** and press `⌘R` on the Antigravity tab. |
+| Custom API | Choose **添加账号 → Codex 自定义 API…**. Enter an OpenAI Responses-compatible base URL and key. Check the address before confirming a key replacement. |
 
 ### Update or uninstall
 
-**Git clone.** From the same source folder, run `git pull --ff-only && ./src/menu.sh --install`.
+**Git clone.** Quit LimitArc. From the same source folder, run `git pull --ff-only && ./src/menu.sh --install`.
 
 **Release ZIP.** Quit LimitArc, download and unzip the new release, and open Terminal in the **newly extracted** folder. Set the destination below to the **existing installation’s source folder**. The command updates the released files in place and preserves your private accounts, settings and run history.
 
@@ -97,7 +101,17 @@ test -f ./src/menu.sh && test -f "$limitarc_dir/src/menu.sh" && \
   (cd "$limitarc_dir" && ./src/menu.sh --install)
 ```
 
-**Uninstall.** Quit LimitArc, run `./src/uninstall.sh` in its source folder to remove its login and scheduled wake agents and its power schedule, then remove `/Applications/LimitArc.app`. Deleting the source folder also deletes its saved credentials, settings and logs. To erase the app’s macOS preferences (including the last selected Codex email), run `defaults delete com.limitarc.app` if that domain exists. If you enabled WidgetKit, its shared quota snapshot is at `~/Library/Group Containers/<TeamID>.com.limitarc.shared/widget-snapshot.json`. Codex’s own login in `~/.codex/` and Antigravity’s shared Keychain login belong to those clients. Use their sign-out controls if you also want to end those sessions.
+**Moving the source folder**
+
+1. If Codex uses a saved API key from this folder, switch back to a ChatGPT subscription or another independent route first. Quit LimitArc and run `./src/uninstall.sh` from the old location to unload the agents.
+2. Move the entire folder, including hidden files. Clear the old build caches in `work/swift-cache/` and `work/menu-build/`. Run `./src/menu.sh --install` from the new location.
+3. Restore any login and wake settings you used. Run `./src/install.sh` if you previously installed the daily agent. Select the saved API connection again to refresh the key path. Verify the current account and schedule.
+
+**Uninstalling**
+
+Quit LimitArc and run `./src/uninstall.sh` to remove the login and wake agents and LimitArc's power schedule. Remove `/Applications/LimitArc.app`. Before deleting the source folder, switch Codex away from any API key stored there. Deleting the folder also erases saved credentials, settings and logs.
+
+To erase macOS preferences, including the last selected Codex email, run `defaults delete com.limitarc.app` if that domain exists. If you enabled WidgetKit, remove its snapshot at `~/Library/Group Containers/<TeamID>.com.limitarc.shared/widget-snapshot.json`. Sign out in the official clients if you also want to end the Codex and Antigravity sessions.
 
 ### Optional CLI Commands
 
@@ -110,27 +124,38 @@ test -f ./src/menu.sh && test -f "$limitarc_dir/src/menu.sh" && \
 
 ---
 
+## Quota refresh
+
+Open **设置 → 通用与外观 → 启动与后台刷新**. Enter a whole number and press Return or leave the field to save.
+
+| Service | Default | Interval | Background checks |
+| --- | --- | --- | --- |
+| Codex | Every 30 seconds | 30–86,400 seconds | Selected or visible accounts |
+| Antigravity | Manual | 1–1,440 minutes, initially 15 | Current login only, with **Antigravity 后台轮询** enabled |
+
+Changing the Antigravity interval leaves its switch unchanged. Press `⌘R` to refresh the open tab. Antigravity enforces a 30-second manual cooldown. Quota refreshes do not send a model prompt.
+
 ## Key Features
 
-- **Seamless Codex & API Switching** — Switch cleanly between up to 8 isolated personal/work ChatGPT logins or custom OpenAI Responses-compatible APIs without re-authenticating, with automatic backup of `~/.codex/` state.
-- **Unified Dual-Service Quota, Settings & Multi-Account Switching** — View Codex 5-hour and weekly quotas (plus reset card balances and 7-day local usage stats) alongside Google Antigravity **Gemini** and **Claude / GPT** dual-pool quotas with per-row 5-hour and weekly (`MM/dd` + `HH:mm`) reset times. Organize accounts with custom ordering in the unified 5-section Settings window (`⌘,`); Antigravity stays minimal with 1 account and expands to a multi-account view at 2+ accounts while checking only the active login via `agy`.
-- **Menu Bar Popover & Floating Dual-Lens Orb** — Glance at real-time status from the menu bar icon, expand the 2+2 symmetric desktop card on hover or click, and get burn-rate tooltips, low-quota switch suggestions, and OpenAI/Google status badges.
-- **API Connection Health & Outage Stats** — Track every saved API route passively from local Codex logs, or opt into periodic active health checks with an hourly, weekly, and heatmap disconnection dashboard.
-- **Opt-In Scheduled Wake & Sleep Protection** — Configure up to two daily wake slots synchronized 1 minute early via `pmset`, protected against duplicates and premature sleep (see [docs/REFERENCE.md](docs/REFERENCE.md) for protocol and ledger details).
+- **Read the limits your plan reports.** Codex cards show available 5-hour, weekly and 30-day windows. Antigravity lists the windows for each Gemini or Claude / GPT pool. A weekly-only pool shows one ring.
+- **Check before switching.** Codex switch suggestions use fresh readings. LimitArc checks the running account and warns if it cannot save the new default. Some open clients need to reopen their session to pick up a different API route.
+- **Track usage.** View reset credits, usage pace and seven days of local Codex activity. The desktop card follows your menu account order.
+- **Monitor API connections.** Local Codex logs provide passive status. You can select a connection for active checks and review outage history.
+- **Schedule wake requests.** Set up to two daily times and optionally wake your Mac one minute early. See the [operational reference](docs/REFERENCE.md) for eligibility and sleep protection.
 
 ### Keyboard Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
-| `⌘1` / `⌘2` / `⌘3` | Switch tab: **Overview (`概览`)** / **Codex** / **Antigravity** |
-| `⌘R` | Force refresh active tab (**Overview** refreshes both services) |
+| `⌘1` / `⌘2` / `⌘3` | Switch between **Overview (`概览`)** / **Codex** / **Antigravity** |
+| `⌘R` | Refresh the active tab (**Overview** refreshes both services) |
 | `⌘,` | Open **Settings & Account Manager (`设置`)** window |
 | `⌘Q` | Quit LimitArc |
 | `Esc` | Return from subview, or press again to dismiss popover |
 
 ### Quota Color Scale
 
-- 🔵 / 🟢 **40–100%** — Blue (5-hour) / Teal (weekly)
+- 🔵 / 🟢 **40–100%** — Blue (5-hour) / Teal (weekly and 30-day)
 - 🟡 **20–39%** — Amber
 - 🟠 **6–19%** — Orange
 - 🔴 **0–5%** — Red (empty track at `0%` or unavailable `–`)
@@ -142,14 +167,12 @@ test -f ./src/menu.sh && test -f "$limitarc_dir/src/menu.sh" && \
 - **Local storage.** LimitArc saves its enrolled logins, API keys, quota snapshots and backups in the ignored `.local/` folder, with private file permissions. It stores local settings under `config/`, run logs under `work/`, and the most recent Codex subscription email in macOS preferences. When enabled, WidgetKit stores account display names and quota values in the local App Group. Keep these runtime files private when sharing a copy of the project.
 - **Antigravity login and quota.** LimitArc uses the system Keychain for the active login and the official `agy` CLI for provider requests. It reads quota only for the active Antigravity login. Enrollment and switching use `/usr/bin/security -i` via a private stdin pipe. Antigravity Desktop’s `state.vscdb` remains under the desktop client’s control. Card email tooltips use the confirmed account email from the official CLI or saved profile. The app also contacts the public OpenAI and Google Cloud status feeds. Optional active API health checks send a model request using your key to the endpoint you configure.
 
-- **Built-in rate-limit & safety guards**:
-  - **403 persistent restriction lock**: Halts automatic Antigravity polling and scheduled wake on restriction responses until resolved and explicitly cleared via **Manual Recovery Check (`手动恢复检查`)**.
-  - **429 automatic 30-minute cooldown**: Shared across the menu app and wake helper to prevent repeated requests during rate limits.
-  - **Bounded random jitter**: Applied automatically to opt-in scheduled wake runs.
-- **Quota checks and scheduled requests**:
-  - Antigravity quota refresh reads strictly via `agy usage --output-format json` (`agy ≥ 1.5.22`, never falling back to `-p /usage` or triggering interactive browser OAuth) and defaults to **manual-only (`⌘R`)**. When optional 15-minute background polling is enabled for the active account, it automatically suspends during system sleep, display sleep, and screen lock, backs off on transient network/proxy errors (`15 → 30 → 60 → 120` min), and pauses on sign-out or outdated/missing CLI until recovery. Codex polls `codex` app-server (`30s`) and public OpenAI/Google Cloud status feeds.
-  - Scheduled wake and active API probes are **off by default**. When enabled, Codex wake sends a model request for each account enabled for that period. Antigravity wake uses the current login and its enabled target pools. These requests can consume quota.
-  - `pmset` power-wake sync runs only on explicit user setup or when noninteractive `sudo -n` is already permitted; LimitArc installs **no root helper or passwordless sudo rule**.
+### Network and power settings
+
+- Antigravity uses `agy usage --output-format json`. Background checks pause during sleep, display sleep or screen lock. Temporary network errors delay retries. Sign-out or an outdated CLI pauses automatic checks until recovery.
+- A provider restriction can pause automatic checks and scheduled wake until you resolve it and run **手动恢复检查**. A rate limit triggers a shared 30-minute cooldown. The [reference](docs/REFERENCE.md) covers retry intervals and recovery.
+- Codex reads quotas through its local app server. Scheduled wake can send a model request for each enabled Codex account and each enabled Antigravity pool on the current login. Public status feeds refresh separately.
+- Power wake uses `pmset` with explicit authorization or an existing noninteractive `sudo` permission. LimitArc installs no privileged helper or passwordless sudo rule.
 
 | Directory | Git Status | Contents |
 | :--- | :--- | :--- |
@@ -174,18 +197,27 @@ bash tests/run_all.sh
 
 ## FAQ
 
-1. **Why does Antigravity only refresh the active account manually instead of polling all accounts or auto-rotating?**
-   To match normal single-account CLI usage and avoid triggering provider abuse checks, LimitArc never calls Google OAuth/userinfo/cloudcode APIs directly, never writes to `state.vscdb`, and never polls or wakes inactive accounts in the background. Inactive rows show only the last cached snapshot captured before switching; press `⌘R` after switching to query the new active login via `agy`.
-   If the current login appears separately from your saved accounts, choose **收录当前登录**. LimitArc verifies the login locally and reuses the matching profile.
-2. **Why build from source instead of downloading a prebuilt `.dmg`?**
-   The release contains source code for local builds. The installer builds for your Mac and records the paths to your Python interpreter and project folder.
-3. **Will an English app UI be supported?**
-   The in-app UI is currently Simplified Chinese while documentation is bilingual. Pull requests adding English UI localization (or a language toggle) are welcome and planned for future polish.
+**Why does Codex show 100% with 已重置 · 估算?**
+
+The reset time has passed and LimitArc is waiting for a new reading. The estimate does not qualify for switch suggestions. **套餐待确认** means the current plan needs confirmation. **需重新授权** means the service rejected the login.
+
+**Why does Antigravity show 当前登录 separately?**
+
+LimitArc could not link the active login to a saved profile. Choose **收录当前登录** to verify it locally. Inactive profiles keep their last reading. After switching, press `⌘R` to check the new account.
+
+**Why did Codex switch while the default stayed unchanged?**
+
+The running server accepted the account, but the default login changed elsewhere or could not be saved. Check which account is active before restarting Codex. After resolving the conflict, select the intended login again if necessary.
+
+**Why build from source?**
+
+Releases provide the source for a local build. The installer records the paths to your project and Python interpreter. The [update and move instructions](#update-or-uninstall) explain how to keep those paths valid.
 
 ---
 
 ## Documentation
 
+- [Release notes](docs/RELEASE_NOTES.md) · [Published releases](https://github.com/YaonanL1230/LimitArc/releases)
 - [Contributing and releases](CONTRIBUTING.md)
 - [Technical & Operational Reference](docs/REFERENCE.md) — detailed scheduling, Antigravity wake, API routing/monitoring, WidgetKit signing, sleep protection, and compatibility notes.
 - [Brand Icon Sources & Attribution](assets/brands/README.md) — source list for bundled provider SVGs.

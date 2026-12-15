@@ -4,7 +4,13 @@ Start a short branch from `main` such as `fix/quota-refresh` or `feat/menu-short
 
 Run `bash tests/run_all.sh` on macOS before submitting. GitHub CI runs the headless tests and builds the app. The local suite also exercises the menu UI. Use synthetic account data in tests, logs, and screenshots.
 
-For a release, update `VERSION` and increment `BUILD_NUMBER` in [src/app_version.py](src/app_version.py). Use a patch version for fixes, a minor version for compatible features, and a major version for breaking changes. After the checks pass, commit the version update separately, create an annotated `vX.Y.Z` tag on that commit, and publish its GitHub Release.
+## Documentation and releases
+
+Keep the [English README](README.md) and [Chinese README](README_ZH.md) aligned on setup, defaults, permissions and common questions. Put detailed behavior, recovery steps and protocol changes in the [reference](docs/REFERENCE.md). Check menu names against the actual Simplified Chinese interface.
+
+Draft [release notes](docs/RELEASE_NOTES.md) in both languages against the previous tag. Lead with the user-visible changes, then cover upgrade steps and compatibility limits. Keep the draft label until the version is confirmed.
+
+For a release, update `VERSION` and increment `BUILD_NUMBER` in [src/app_version.py](src/app_version.py). Use a patch version for fixes, a minor version for compatible features, and a major version for breaking changes. After the checks pass, commit the version update separately, create an annotated `vX.Y.Z` tag on that commit, and publish the matching notes with its GitHub Release.
 
 ## Commit and tag privacy
 
