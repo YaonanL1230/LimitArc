@@ -1,4 +1,4 @@
-# LimitArc v1.3.0 · Draft / 草稿
+# LimitArc v1.3.0
 
 **Independent quota refresh intervals and safer account switching**
 
@@ -6,7 +6,9 @@
 
 ## 简体中文
 
-现在可以让 Codex 每 30 秒更新一次，同时保留 Antigravity 的手动刷新。切换账号时，LimitArc 会核对运行中的登录，避免把旧账号的额度显示在新账号上。
+现在可以分别设置 Codex 和 Antigravity 的刷新频率。切换账号时，LimitArc 会核对运行中的登录，避免把旧账号的额度显示在新账号上。
+
+**首次安装**　从下方 **Assets** 下载 **Source code (zip)**，解压到固定目录并在该目录运行 `./src/menu.sh --install`。安装后请保留源码目录。详见[环境要求与安装步骤](https://github.com/YaonanL1230/LimitArc/blob/v1.3.0/README_ZH.md#快速开始)。
 
 ### 额度与显示
 
@@ -28,7 +30,11 @@
 
 ## English
 
-You can refresh Codex every 30 seconds while keeping Antigravity on manual refresh. LimitArc checks the running login during a switch and discards stale responses from the previous account.
+You can now set separate refresh intervals for Codex and Antigravity. LimitArc checks the running login during a switch and discards stale responses from the previous account.
+
+**First install**
+
+Download **Source code (zip)** under **Assets**, extract it to a permanent folder and run `./src/menu.sh --install` there. Keep the folder after installation. See the [requirements and quick start](https://github.com/YaonanL1230/LimitArc/blob/v1.3.0/README.md#quick-start).
 
 ### Quota and display
 
