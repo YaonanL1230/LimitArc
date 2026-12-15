@@ -25,7 +25,8 @@ struct AntigravityQuotaPresentation {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
         let stripped = trimmed.replacingOccurrences(of: "Google AI ", with: "", options: [.anchored, .caseInsensitive])
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !stripped.isEmpty else { return nil }
+        guard !stripped.isEmpty, !["unknown", "unspecified", "none", "null", "n/a", "unavailable"]
+            .contains(stripped.lowercased()) else { return nil }
         if stripped == stripped.lowercased() {
             return stripped.prefix(1).uppercased() + stripped.dropFirst()
         }
@@ -33,7 +34,8 @@ struct AntigravityQuotaPresentation {
     }
 
     var subscriptionTierLabel: String? {
-        Self.formattedTierLabel(state?.snapshot?.subscriptionTier)
+        guard let state, state.lastError == nil, state.status == .success || state.status == .stale else { return nil }
+        return Self.formattedTierLabel(state.usableSnapshot?.subscriptionTier)
     }
 
     var emptyListMessage: String {

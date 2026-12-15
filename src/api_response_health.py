@@ -1,5 +1,5 @@
 """Read Codex transport and turn evidence without sending requests or reading transcripts."""
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 import json
 import os
@@ -7,10 +7,9 @@ from typing import Optional
 from pathlib import Path
 import re
 import sqlite3
-import threading
 import time
 
-from runtime import file_stamp, sqlite_stamp
+from runtime import BoundedCache, default_codex_home, file_stamp, http_outcome as _http_outcome, open_sqlite_ro, sqlite_stamp
 
 
 FRESH_SECONDS = 600
@@ -21,8 +20,7 @@ RETRY_TARGET = 'codex_core::responses_retry'
 RETRY_EVENT = '}: stream disconnected - retrying sampling request'
 UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I)
 _HTTP_STATUS_RE = re.compile(r'[1-5][0-9]{2}')
-_CACHED_INC_LOCK = threading.Lock()
-_CACHED_INC_STATE = {}
+_CACHED_INC_STATE = BoundedCache(8)
 
 
 @dataclass(frozen=True)
@@ -41,24 +39,6 @@ class Request:
     def public(self):
         return dict(observedAt=self.at, expiresAt=self.at + FRESH_SECONDS,
                     httpStatus=self.status, outcome=self.outcome)
-
-
-def _http_outcome(status):
-    if 200 <= status < 300:
-        return 'responded'
-    if status in (401, 403, 407):
-        return 'access'
-    if status == 429:
-        return 'limited'
-    if status == 400:
-        return 'incompatible'
-    if status == 408:
-        return 'timeout'
-    if status == 504:
-        return 'gatewayTimeout'
-    if 500 <= status < 600:
-        return 'upstreamError'
-    return 'requestError'
 
 
 def _requests(db, url, now):
@@ -269,16 +249,17 @@ def _recent(db, history, url, now):
 
 
 def _open_read_only(database):
-    return closing(sqlite3.connect(Path(database).resolve().as_uri() + '?mode=ro', uri=True, timeout=0.2))
+    return open_sqlite_ro(database, timeout=0.2)
+
+
+def _default_database(database):
+    return default_codex_home() / 'logs_2.sqlite' if database is None else Path(database)
 
 
 def read_observations(connections, database=None, now=None):
     if not connections:
         return {}
-    if database is None:
-        home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser()
-        database = home / 'logs_2.sqlite'
-    database = Path(database)
+    database = _default_database(database)
     now = time.time() if now is None else now
     try:
         with ExitStack() as stack:
@@ -452,10 +433,7 @@ def _event_to_list(event):
 
 def _read_incremental_impl(connections, state=None, database=None, now=None):
     """Read new committed log IDs and return a cursor containing only classified evidence."""
-    if database is None:
-        home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser()
-        database = home / 'logs_2.sqlite'
-    database = Path(database)
+    database = _default_database(database)
     now = time.time() if now is None else now
     since = now - LOOKBACK_SECONDS
     routes = {connection['url'].rstrip('/') + '/responses': connection['name'] for connection in connections}
@@ -519,11 +497,7 @@ def read_cached_incremental(root, connections, database=None, now=None):
     """Persist the incremental log cursor locally to avoid large cross-process pipe payloads."""
     import wake
     from runtime import locked
-    if database is None:
-        home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser()
-        db_path = home / 'logs_2.sqlite'
-    else:
-        db_path = Path(database)
+    db_path = _default_database(database)
     now_val = time.time() if now is None else now
     since = now_val - LOOKBACK_SECONDS
     cursor_path = Path(root) / '.local/state/api-health-cursor.json'
@@ -535,8 +509,7 @@ def read_cached_incremental(root, connections, database=None, now=None):
 
     can_fast_hit = _parse_event is _ORIG_PARSE_EVENT
     if can_fast_hit:
-        with _CACHED_INC_LOCK:
-            cached = _CACHED_INC_STATE.get(cache_key)
+        cached = _CACHED_INC_STATE.get(cache_key)
         if (cached is not None
                 and cached['logs_stamp'] == logs_stamp
                 and cached['hist_stamp'] == hist_stamp
@@ -550,8 +523,7 @@ def read_cached_incremental(root, connections, database=None, now=None):
     try:
         with locked(cursor_path.with_suffix('.lock')):
             previous = None
-            with _CACHED_INC_LOCK:
-                cached = _CACHED_INC_STATE.get(cache_key)
+            cached = _CACHED_INC_STATE.get(cache_key)
             if cached is not None and cached['cursor_stamp'] == file_stamp(cursor_path):
                 previous = cached['state']
             else:
@@ -577,20 +549,17 @@ def read_cached_incremental(root, connections, database=None, now=None):
                     min_at = ev_at
                 if ev_at > now_val:
                     has_future = True
-            with _CACHED_INC_LOCK:
-                if len(_CACHED_INC_STATE) >= 8:
-                    _CACHED_INC_STATE.clear()
-                _CACHED_INC_STATE[cache_key] = {
-                    # A commit after the scan must invalidate these observations.
-                    'logs_stamp': logs_stamp,
-                    'hist_stamp': hist_stamp,
-                    'cursor_stamp': new_cursor_stamp,
-                    'state': new_state,
-                    'observations': _clone_observations(result['observations']),
-                    'min_at': min_at,
-                    'has_future': has_future,
-                    'now': now_val,
-                }
+            _CACHED_INC_STATE.set(cache_key, {
+                # A commit after the scan must invalidate these observations.
+                'logs_stamp': logs_stamp,
+                'hist_stamp': hist_stamp,
+                'cursor_stamp': new_cursor_stamp,
+                'state': new_state,
+                'observations': _clone_observations(result['observations']),
+                'min_at': min_at,
+                'has_future': has_future,
+                'now': now_val,
+            })
             return result['observations']
     except BlockingIOError:
         return read_observations(connections, database=db_path, now=now_val)

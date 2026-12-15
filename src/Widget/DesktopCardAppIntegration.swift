@@ -11,6 +11,7 @@ extension DesktopCardSnapshot {
                                       providerIcon: PopoverBrand.account(email: account.email, googleAccount: false)?.rawValue,
                                       isCurrent: account.name == data.activeCodexName,
                                       fiveHourPercent: quota.fiveHour.percent, weeklyPercent: quota.weekly.percent,
+                                      thirtyDayPercent: quota.thirtyDay.percent,
                                       isSavedOAuth: account.hasOAuthIdentity && !sharedAliases.contains(account.name))
         }
         var antigravity: [AntigravityWidgetAccount] = []
@@ -24,7 +25,10 @@ extension DesktopCardSnapshot {
                 AntigravityWidgetAccount(id: AntigravityQuotaSnapshot.currentAccountID, name: agyTitle,
                                          providerIcon: nil, isCurrent: true,
                                          gemini5h: gemini.fiveHour, geminiWeekly: gemini.weekly,
-                                         claude5h: claude.fiveHour, claudeWeekly: claude.weekly),
+                                         claude5h: claude.fiveHour, claudeWeekly: claude.weekly,
+                                         geminiThirtyDay: gemini.thirtyDay, claudeThirtyDay: claude.thirtyDay,
+                                         geminiAdditionalWindows: gemini.additionalWindows.isEmpty ? nil : gemini.additionalWindows,
+                                         claudeAdditionalWindows: claude.additionalWindows.isEmpty ? nil : claude.additionalWindows),
             ]
         }
         let wake = (data.today(.codex) ?? data.today(.antigravity))?.text ?? "–"

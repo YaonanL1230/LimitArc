@@ -10,7 +10,9 @@ final class EmeraldStatisticsModel: ObservableObject {
     }
     @Published var weeklyView: WeeklyView = .today
     private(set) var reportDate: Date
-    private var calendar: Calendar { EmeraldReport.calendar(localZone ? .current : EmeraldReport.defaultZone) }
+    static let weekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+    private var reportZone: TimeZone { localZone ? .current : EmeraldReport.defaultZone }
+    private var calendar: Calendar { EmeraldReport.calendar(reportZone) }
     private var todayIndex: Int { (calendar.component(.weekday, from: reportDate) + 5) % 7 }
     private var displayedDay: Int {
         if case .day(let index) = weeklyView { return index }
@@ -20,8 +22,7 @@ final class EmeraldStatisticsModel: ObservableObject {
         let monday = EmeraldReport.weekStart(reportDate, calendar)
         let date = calendar.date(byAdding: .day, value: displayedDay, to: monday)!
         let prefix = displayedDay == todayIndex ? "今天 · " : ""
-        let weekday = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][displayedDay]
-        return "\(prefix)\(calendar.component(.month, from: date))月\(calendar.component(.day, from: date))日 \(weekday)"
+        return "\(prefix)\(calendar.component(.month, from: date))月\(calendar.component(.day, from: date))日 \(Self.weekdays[displayedDay])"
     }
     var chartBins: [EmeraldBin]? {
         guard let report else { return nil }
@@ -78,8 +79,7 @@ final class EmeraldStatisticsModel: ObservableObject {
         }
         reportDate = now
         report = monitor.routeName.flatMap {
-            monitor.history.report($0, at: now, weeks: longTerm ? weeks : 1,
-                                   zone: localZone ? .current : EmeraldReport.defaultZone)
+            monitor.history.report($0, at: now, weeks: longTerm ? weeks : 1, zone: reportZone)
         }
     }
 }
@@ -89,7 +89,7 @@ struct EmeraldStatisticsView: View {
     private var hourly: Bool { model.weeklyView != .weekdays }
     @State private var pinned: Int?
     @State private var hover: Int?
-    private let days = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+    private let days = EmeraldStatisticsModel.weekdays
 
     private func label(_ index: Int) -> String {
         if model.longTerm { return String(format: "%@ %02d:00", days[index / 24], index % 24) }
@@ -156,22 +156,19 @@ struct EmeraldStatisticsView: View {
         } label: { Image(systemName: "ellipsis.circle") }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("统计选项")
     }
+    private func legendItem(dotColor: Color, text: String) -> some View {
+        HStack(spacing: 4) {
+            if !model.longTerm { Circle().fill(dotColor).frame(width: 7, height: 7) }
+            Text(text)
+        }
+    }
+
     private func summaryLegend(_ bins: [EmeraldBin]?) -> some View {
         let totals = bins.map(summaryTotals) ?? EmeraldBin()
         return HStack(spacing: 10) {
             if totals.totalChecks > 0 {
-                HStack(spacing: 4) {
-                    if !model.longTerm {
-                        Circle().fill(Color.green.opacity(0.8)).frame(width: 7, height: 7)
-                    }
-                    Text("成功 \(totals.successCount)")
-                }
-                HStack(spacing: 4) {
-                    if !model.longTerm {
-                        Circle().fill(Color.red.opacity(0.85)).frame(width: 7, height: 7)
-                    }
-                    Text("断连 \(totals.count)")
-                }
+                legendItem(dotColor: .green.opacity(0.8), text: "成功 \(totals.successCount)")
+                legendItem(dotColor: .red.opacity(0.85), text: "断连 \(totals.count)")
                 if let availability = totals.availability {
                     Text("· 可用率 \(availabilityText(availability))").foregroundStyle(.secondary)
                 }

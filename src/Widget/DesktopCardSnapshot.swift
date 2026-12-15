@@ -22,6 +22,14 @@ struct DesktopCardPage: Equatable {
     var isEmpty: Bool { codex.isEmpty && antigravityGaugeCount == 0 }
     var hasBothServices: Bool { !codex.isEmpty && antigravityGaugeCount > 0 }
     var usesSharedFooter: Bool { !hasBothServices || codex.count != antigravityGaugeCount }
+
+    func usesDualWindowLegend(for selectedPool: DesktopAntigravityPool) -> Bool {
+        let quotas = codex.map(\.cardQuota) + antigravityPools.map(\.quota)
+            + antigravity.map { $0.reading(for: selectedPool).quota }
+        return !quotas.isEmpty && quotas.allSatisfy {
+            $0.fiveHour != nil && $0.weekly != nil && $0.thirtyDay == nil && $0.additionalWindows.isEmpty
+        }
+    }
 }
 
 enum DesktopCardLayout {
@@ -96,7 +104,7 @@ extension DesktopCardSnapshot {
         var candidates: [DesktopOrbCandidate] = []
         if let codex = activeOrbCodex {
             candidates.append(.init(accountID: codex.id, pool: .codex, name: codex.name,
-                                    quota: .init(fiveHour: codex.fiveHourPercent, weekly: codex.weeklyPercent)))
+                                    quota: codex.cardQuota))
         }
         if let agy = activeAntigravity {
             candidates.append(.init(accountID: agy.id, pool: .gemini, name: agy.name, quota: agy.geminiQuota))
@@ -106,12 +114,22 @@ extension DesktopCardSnapshot {
     }
 }
 
+extension CodexWidgetAccount {
+    var cardQuota: DesktopCardQuota {
+        DesktopCardQuota(fiveHour: fiveHourPercent, weekly: weeklyPercent, thirtyDay: thirtyDayPercent)
+    }
+}
+
 extension AntigravityWidgetAccount {
     var geminiQuota: DesktopCardQuota {
-        DesktopCardQuota(fiveHour: gemini5h, weekly: geminiWeekly)
+        DesktopCardQuota(fiveHour: gemini5h, weekly: geminiWeekly, thirtyDay: geminiThirtyDay,
+                         additionalWindows: geminiAdditionalWindows ?? [])
     }
 
-    var claudeQuota: DesktopCardQuota { .init(fiveHour: claude5h, weekly: claudeWeekly) }
+    var claudeQuota: DesktopCardQuota {
+        DesktopCardQuota(fiveHour: claude5h, weekly: claudeWeekly, thirtyDay: claudeThirtyDay,
+                         additionalWindows: claudeAdditionalWindows ?? [])
+    }
 
     func reading(for selection: DesktopAntigravityPool) -> (pool: DesktopOrbPool, quota: DesktopCardQuota) {
         selection.reading(gemini: geminiQuota, claude: claudeQuota)
@@ -121,7 +139,7 @@ extension AntigravityWidgetAccount {
         [
             AntigravityPoolGauge(id: "gemini", title: "Gemini", icon: "gemini", quota: geminiQuota),
             AntigravityPoolGauge(id: "claude", title: "Claude", icon: "claude", quota: claudeQuota),
-        ]
+        ].filter { $0.quota.lowest != nil }
     }
 }
 
@@ -150,11 +168,32 @@ enum DesktopOrbPlacement {
 struct DesktopCardQuota: Equatable {
     let fiveHour: Double?
     let weekly: Double?
+    var thirtyDay: Double? = nil
+    var additionalWindows: [DesktopQuotaWindow] = []
 
-    var lowest: Double? { Self.lowest(fiveHour, weekly) }
+    struct Ring {
+        let title: String
+        let percent: Double?
+        let colorWindow: QuotaColorScale.Window
+        var abbreviatedTitle: String? = nil
+    }
 
-    static func lowest(_ first: Double?, _ second: Double?) -> Double? {
-        [first, second].compactMap { $0 }.filter(\.isFinite).min()
+    var rings: [Ring] {
+        let known = [Ring(title: "5h", percent: fiveHour, colorWindow: .fiveHour),
+                     Ring(title: "每周", percent: weekly, colorWindow: .weekly, abbreviatedTitle: "周"),
+                     Ring(title: "30 天", percent: thirtyDay, colorWindow: .weekly)]
+        let additional = additionalWindows.map { Ring(title: $0.title, percent: $0.percent, colorWindow: .weekly) }
+        return (known + additional).filter { $0.percent?.isFinite == true }
+    }
+
+    var visibleRings: [Ring] {
+        let reported = rings
+        guard reported.count > 3 else { return reported }
+        return Array(reported.sorted { ($0.percent ?? 100) < ($1.percent ?? 100) }.prefix(3))
+    }
+
+    var lowest: Double? {
+        rings.compactMap(\.percent).min()
     }
 
     static func arcFraction(_ percent: Double?) -> Double {

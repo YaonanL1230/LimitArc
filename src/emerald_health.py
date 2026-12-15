@@ -13,16 +13,17 @@ except ImportError:
 
 import api_connections
 import cc_switch_models
-from runtime import file_stamp
+from runtime import BoundedCache, default_codex_home, file_stamp, http_outcome
 
 
 TIMEOUT = 30
 MAX_RESPONSE_BYTES = 256 * 1024
 MAX_OUTPUT_TOKENS = 256
 _HTTP_MODULES = None
-_CACHE_LOCK = threading.Lock()
-_CODEX_CONFIG_CACHE = {}
-_CATALOG_MODELS_CACHE = {}
+_CODEX_CONFIG_CACHE = BoundedCache(16)
+_CATALOG_MODELS_CACHE = BoundedCache(
+    16, copy_fn=lambda rows: [{'id': o['id'], 'reasoningLevels': list(o['reasoningLevels'])} for o in rows],
+)
 
 
 def _http_modules():
@@ -108,19 +109,7 @@ def _result(outcome, status=None):
 
 
 def _http_outcome(status):
-    if status in (401, 403, 407):
-        return 'access'
-    if status == 429:
-        return 'limited'
-    if status == 400:
-        return 'incompatible'
-    if status == 408:
-        return 'timeout'
-    if status == 504:
-        return 'gatewayTimeout'
-    if 500 <= status < 600:
-        return 'upstreamError'
-    return 'requestError'
+    return http_outcome(status, include_success=False)
 
 
 def _transport_error(error):
@@ -164,17 +153,35 @@ def _parse_codex_toml(text):
     return fields.get('model'), raw_url, fields.get('model_catalog_json')
 
 
+def _extract_catalog_models(data):
+    raw_models = data.get('models') if isinstance(data, dict) else None
+    if not isinstance(raw_models, list):
+        return []
+    options, seen = [], set()
+    for entry in raw_models:
+        if not isinstance(entry, dict):
+            continue
+        slug = entry.get('slug')
+        if not isinstance(slug, str) or not slug or slug in seen:
+            continue
+        raw_levels = entry.get('supported_reasoning_levels')
+        levels = [
+            lv.get('effort') for lv in raw_levels
+            if isinstance(lv, dict) and isinstance(lv.get('effort'), str) and lv.get('effort')
+        ] if isinstance(raw_levels, list) else []
+        options.append({'id': slug, 'reasoningLevels': levels})
+        seen.add(slug)
+    return options
+
+
 def _codex_config_model(base, *, home=None):
-    codex_home = (Path(home) / '.codex') if home is not None else Path(
-        os.environ.get('CODEX_HOME') or Path.home() / '.codex'
-    ).expanduser()
+    codex_home = (Path(home) / '.codex') if home is not None else default_codex_home()
     config_path = codex_home / 'config.toml'
     config_stamp = file_stamp(config_path)
     if config_stamp is None:
         return None
     cache_key = (str(config_path), base, config_stamp)
-    with _CACHE_LOCK:
-        cached = _CODEX_CONFIG_CACHE.get(cache_key)
+    cached = _CODEX_CONFIG_CACHE.get(cache_key)
     if cached is not None:
         cat_path, cat_stamp, value = cached
         if cat_path is None or file_stamp(cat_path) == cat_stamp:
@@ -186,9 +193,6 @@ def _codex_config_model(base, *, home=None):
     except OSError:
         return None
 
-    model = None
-    raw_url = None
-    catalog_ref = None
     if tomllib is not None:
         try:
             data = tomllib.loads(text)
@@ -198,8 +202,7 @@ def _codex_config_model(base, *, home=None):
         providers = data.get('model_providers')
         table = providers.get(provider) if isinstance(providers, dict) and isinstance(provider, str) else None
         raw_url = table.get('base_url') if isinstance(table, dict) else None
-        model = data.get('model')
-        catalog_ref = data.get('model_catalog_json')
+        model, catalog_ref = data.get('model'), data.get('model_catalog_json')
     else:
         model, raw_url, catalog_ref = _parse_codex_toml(text)
 
@@ -211,15 +214,10 @@ def _codex_config_model(base, *, home=None):
         return None
 
     if norm_url != base or not isinstance(model, str) or not model.strip():
-        with _CACHE_LOCK:
-            if len(_CODEX_CONFIG_CACHE) >= 16:
-                _CODEX_CONFIG_CACHE.clear()
-            _CODEX_CONFIG_CACHE[cache_key] = (None, None, None)
+        _CODEX_CONFIG_CACHE.set(cache_key, (None, None, None))
         return None
     model = model.strip()
-    levels = []
-    catalog_path = None
-    catalog_stamp = None
+    levels, catalog_path, catalog_stamp = [], None, None
     if isinstance(catalog_ref, str) and catalog_ref:
         catalog_path = Path(catalog_ref).expanduser()
         if not catalog_path.is_absolute():
@@ -227,20 +225,11 @@ def _codex_config_model(base, *, home=None):
         catalog_stamp = file_stamp(catalog_path)
         try:
             catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
-            models = catalog.get('models') if isinstance(catalog, dict) else None
-            if isinstance(models, list):
-                entry = next((m for m in models if isinstance(m, dict) and m.get('slug') == model), None)
-                raw_levels = entry.get('supported_reasoning_levels') if isinstance(entry, dict) else None
-                if isinstance(raw_levels, list):
-                    levels = [lv.get('effort') for lv in raw_levels
-                              if isinstance(lv, dict) and isinstance(lv.get('effort'), str)]
+            levels = next((o['reasoningLevels'] for o in _extract_catalog_models(catalog) if o['id'] == model), [])
         except (OSError, ValueError, TypeError):
             pass
     result = (model, list(levels))
-    with _CACHE_LOCK:
-        if len(_CODEX_CONFIG_CACHE) >= 16:
-            _CODEX_CONFIG_CACHE.clear()
-        _CODEX_CONFIG_CACHE[cache_key] = (str(catalog_path) if catalog_path is not None else None, catalog_stamp, result)
+    _CODEX_CONFIG_CACHE.set(cache_key, (str(catalog_path) if catalog_path is not None else None, catalog_stamp, result))
     return result
 
 
@@ -250,10 +239,9 @@ def _saved_api_catalog_models(root, name):
     if dir_stamp is None or not models_dir.is_dir():
         return []
     cache_key = (str(models_dir), name, dir_stamp)
-    with _CACHE_LOCK:
-        cached = _CATALOG_MODELS_CACHE.get(cache_key)
+    cached = _CATALOG_MODELS_CACHE.get(cache_key)
     if cached is not None:
-        return [{'id': o['id'], 'reasoningLevels': list(o['reasoningLevels'])} for o in cached]
+        return cached
     candidates = sorted(
         (p for p in models_dir.glob(f'{name}-*.json') if p.is_file()),
         key=lambda p: p.stat().st_mtime_ns,
@@ -262,35 +250,13 @@ def _saved_api_catalog_models(root, name):
     found = []
     for path in candidates:
         try:
-            data = json.loads(path.read_text(encoding='utf-8'))
+            options = _extract_catalog_models(json.loads(path.read_text(encoding='utf-8')))
         except (OSError, ValueError):
             continue
-        raw_models = data.get('models') if isinstance(data, dict) else None
-        if not isinstance(raw_models, list):
-            continue
-        options = []
-        seen = set()
-        for entry in raw_models:
-            if not isinstance(entry, dict):
-                continue
-            slug = entry.get('slug')
-            if not isinstance(slug, str) or not slug or slug in seen:
-                continue
-            raw_levels = entry.get('supported_reasoning_levels')
-            levels = [
-                lv.get('effort') for lv in raw_levels
-                if isinstance(lv, dict) and isinstance(lv.get('effort'), str) and lv.get('effort')
-            ] if isinstance(raw_levels, list) else []
-            options.append({'id': slug, 'reasoningLevels': levels})
-            seen.add(slug)
         if options:
             found = options
             break
-    with _CACHE_LOCK:
-        if len(_CATALOG_MODELS_CACHE) >= 16:
-            _CATALOG_MODELS_CACHE.clear()
-        _CATALOG_MODELS_CACHE[cache_key] = found
-    return [{'id': o['id'], 'reasoningLevels': list(o['reasoningLevels'])} for o in found]
+    return _CATALOG_MODELS_CACHE.set(cache_key, found)
 
 
 def _levels_for_model(root, name, base, model, *, home=None):

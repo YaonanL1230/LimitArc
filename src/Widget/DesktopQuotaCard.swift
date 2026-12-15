@@ -17,47 +17,8 @@ struct DesktopQuotaCard: View {
     let openAccountManager: () -> Void
     let changePage: (Int) -> Void
     let antigravityPool: DesktopAntigravityPool
-    let antigravityEmail: String?
+    var antigravityEmail: String? = nil
     var showAccounts: ((DesktopCardTab) -> Void)? = nil
-
-    init(isMedium: Bool, snapshot: DesktopCardSnapshot, page: DesktopCardPage, pageIndex: Int, pageCount: Int,
-         open: @escaping (DesktopCardTab) -> Void, switchAccount: @escaping (DesktopCardTab, String) -> Void,
-         openStatistics: @escaping () -> Void, openAccountManager: @escaping () -> Void,
-         changePage: @escaping (Int) -> Void, antigravityPool: DesktopAntigravityPool,
-         antigravityEmail: String? = nil, showAccounts: ((DesktopCardTab) -> Void)? = nil) {
-        self.isMedium = isMedium
-        self.snapshot = snapshot
-        self.page = page
-        self.pageIndex = pageIndex
-        self.pageCount = pageCount
-        self.open = open
-        self.switchAccount = switchAccount
-        self.openStatistics = openStatistics
-        self.openAccountManager = openAccountManager
-        self.changePage = changePage
-        self.antigravityPool = antigravityPool
-        self.antigravityEmail = antigravityEmail
-        self.showAccounts = showAccounts
-    }
-
-    init(isMedium: Bool, snapshot: DesktopCardSnapshot, open: ((DesktopCardTab) -> Void)? = nil) {
-        let pages = isMedium ? DesktopCardLayout.mediumPages(for: snapshot, windowWidth: 480)
-            : [DesktopCardLayout.smallPage(for: snapshot)]
-        self.init(
-            isMedium: isMedium,
-            snapshot: snapshot,
-            page: pages.first ?? DesktopCardPage(),
-            pageIndex: 0,
-            pageCount: pages.count,
-            open: open ?? { _ in },
-            switchAccount: { _, _ in },
-            openStatistics: {},
-            openAccountManager: {},
-            changePage: { _ in },
-            antigravityPool: .gemini,
-            showAccounts: nil
-        )
-    }
 
     private var usesSharedFooter: Bool { page.usesSharedFooter || snapshot.monitoredRoute == nil }
 
@@ -122,7 +83,11 @@ struct DesktopQuotaCard: View {
             header("LimitArc 概览", legend: "外 5h · 内 周")
             VStack(spacing: 5) {
                 if page.isEmpty {
-                    addAccounts.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if snapshot.antigravityAccounts.isEmpty {
+                        addAccounts.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        Text("暂无额度数据").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 } else if page.hasBothServices {
                     GeometryReader { geometry in
                         let width = DesktopCardLayout.codexColumnWidth(for: page, contentWidth: geometry.size.width)
@@ -264,7 +229,9 @@ struct DesktopQuotaCard: View {
             }
             Spacer(minLength: 4)
             if pageCount > 1 { pager }
-            Text(legend).font(.system(size: 11)).foregroundStyle(.secondary)
+            if !showsRingTitles {
+                Text(legend).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
         }
         .frame(height: 22)
         .lineLimit(1)
@@ -315,7 +282,8 @@ struct DesktopQuotaCard: View {
                        quota: DesktopCardQuota?) -> some View {
         let gaugeSize: ConcentricSemiGaugeSize = isMedium ? .medium : .small
         let labelWidth = gaugeSize.hollowDiameter - 6
-        return ConcentricSemiGauge(quota: quota ?? DesktopCardQuota(fiveHour: nil, weekly: nil), size: gaugeSize) {
+        return ConcentricSemiGauge(quota: quota ?? DesktopCardQuota(fiveHour: nil, weekly: nil),
+                                   size: gaugeSize, showsTitles: showsRingTitles) {
             let brand = icon.flatMap(PopoverBrand.init(rawValue:)) ?? fallback
             if current {
                 let dot: CGFloat = 4.5
@@ -340,6 +308,8 @@ struct DesktopQuotaCard: View {
             }
         }
     }
+
+    private var showsRingTitles: Bool { !page.usesDualWindowLegend(for: antigravityPool) }
 
     private func accountName(_ name: String, size: CGFloat, width: CGFloat) -> some View {
         let fittedSize = size * max(0.75, min(1, width / max(1, nameWidth(name, size: size))))
@@ -402,12 +372,6 @@ struct DesktopQuotaCard: View {
     }
 }
 
-private extension CodexWidgetAccount {
-    var cardQuota: DesktopCardQuota {
-        DesktopCardQuota(fiveHour: fiveHourPercent, weekly: weeklyPercent)
-    }
-}
-
 // Stationary cards track the whole panel's drag gesture in AppKit. Register the
 // rendered button bounds so a click can use the same action as a hover card.
 struct DesktopCardActionRegion: NSViewRepresentable {
@@ -436,5 +400,18 @@ struct DesktopCardActionRegion: NSViewRepresentable {
             if dispatch(in: child, windowPoint: windowPoint) { return true }
         }
         return false
+    }
+}
+
+extension DesktopQuotaCard {
+    init(isMedium: Bool, snapshot: DesktopCardSnapshot, open: ((DesktopCardTab) -> Void)? = nil) {
+        let pages = isMedium ? DesktopCardLayout.mediumPages(for: snapshot, windowWidth: 480)
+            : [DesktopCardLayout.smallPage(for: snapshot)]
+        self.init(
+            isMedium: isMedium, snapshot: snapshot, page: pages.first ?? DesktopCardPage(),
+            pageIndex: 0, pageCount: pages.count, open: open ?? { _ in },
+            switchAccount: { _, _ in }, openStatistics: {}, openAccountManager: {},
+            changePage: { _ in }, antigravityPool: .gemini, showAccounts: nil
+        )
     }
 }

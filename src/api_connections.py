@@ -1,18 +1,16 @@
 """Store Codex API connections privately and expose only their display metadata."""
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import hashlib
 import json
 from pathlib import Path
 import re
-import threading
 from urllib.parse import urlsplit, urlunsplit
 
 import wake
-from runtime import file_stamp, locked
+from runtime import BoundedCache, file_stamp, locked
 
 _IPV4_RE = re.compile(r'[0-9.]+')
-_READ_CACHE_LOCK = threading.Lock()
-_READ_CACHE = {}
+_READ_CACHE = BoundedCache(8, copy_fn=lambda d: {k: dict(v) for k, v in d.items()})
 
 NAME_PREFIX = 'limitarc-api-'
 VALID_NAME = re.compile(re.escape(NAME_PREFIX) + r'[0-9a-f]{24}')
@@ -144,10 +142,9 @@ def _read(path):
             return {}
         raise ValueError(STATE_ERROR)
     key = (str(path), stamp)
-    with _READ_CACHE_LOCK:
-        cached = _READ_CACHE.get(key)
+    cached = _READ_CACHE.get(key)
     if cached is not None:
-        return {k: dict(v) for k, v in cached.items()}
+        return cached
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
         if not isinstance(data, dict):
@@ -158,21 +155,16 @@ def _read(path):
             if connection['name'] != name:
                 raise ValueError
             if isinstance(entry, dict):
-                display_name = _display_name(entry.get('displayName', ''))
-                if display_name:
-                    connection['displayName'] = display_name
-                probe_model = _probe_model(entry.get('probeModel'))
-                if probe_model:
-                    connection['probeModel'] = probe_model
-                probe_effort = _probe_reasoning_effort(entry.get('probeReasoningEffort'))
-                if probe_effort:
-                    connection['probeReasoningEffort'] = probe_effort
+                for field, parse in (
+                    ('displayName', lambda e: _display_name(e.get('displayName', ''))),
+                    ('probeModel', lambda e: _probe_model(e.get('probeModel'))),
+                    ('probeReasoningEffort', lambda e: _probe_reasoning_effort(e.get('probeReasoningEffort'))),
+                ):
+                    parsed = parse(entry)
+                    if parsed:
+                        connection[field] = parsed
             connections[name] = connection
-        with _READ_CACHE_LOCK:
-            if len(_READ_CACHE) >= 8:
-                _READ_CACHE.clear()
-            _READ_CACHE[key] = {k: dict(v) for k, v in connections.items()}
-        return connections
+        return _READ_CACHE.set(key, connections)
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
@@ -211,107 +203,115 @@ def _key_path(root, name):
     return (root / KEYS_PATH / (name + '.key')).absolute()
 
 
-def add(root, url, key, display_name=''):
+@contextmanager
+def _locked_connections(root):
+    path = root / STATE_PATH
+    try:
+        with locked(path.with_suffix('.lock')):
+            yield path, _read(path)
+    except BlockingIOError:
+        raise ValueError('API 连接正在保存，请稍后重试。') from None
+
+
+def _update_fields(root, name, updates, *, require_valid_name=True):
+    if require_valid_name and (not isinstance(name, str) or not VALID_NAME.fullmatch(name)):
+        raise ValueError('找不到已保存的 API 连接。')
+    with _locked_connections(root) as (path, connections):
+        connection = connections.get(name)
+        if connection is None:
+            raise ValueError('找不到已保存的 API 连接。')
+        changed = False
+        for field, value in updates:
+            if value != connection.get(field):
+                if value:
+                    connection[field] = value
+                else:
+                    connection.pop(field, None)
+                changed = True
+        if changed:
+            _write(path, connections)
+    return _public(root, connection)
+
+
+def _prepare(url, key, display_name):
     connection = _connection(url)
     _require_secure_transport(connection['url'])
     label = _display_name(display_name)
     _validate_key(key)
+    return connection, label
+
+
+def _revision(name, previous, key_path):
+    state = json.dumps([name, previous, file_stamp(key_path)], sort_keys=True)
+    return hashlib.sha256(state.encode()).hexdigest()
+
+
+def preview_add(root, url, key, display_name=''):
+    connection, _ = _prepare(url, key, display_name)
     name = connection['name']
-    path = root / STATE_PATH
+    previous = _read(root / STATE_PATH).get(name)
+    path = _key_path(root, name)
+    return {'url': connection['url'], 'replacing': previous is not None or path.exists(),
+            'revision': _revision(name, previous, path)}
+
+
+def add(root, url, key, display_name='', *, expected_revision=None):
+    connection, label = _prepare(url, key, display_name)
+    name = connection['name']
     key_path = _key_path(root, name)
-    try:
-        with locked(path.with_suffix('.lock')):
-            connections = _read(path)
-            previous = connections.get(name)
-            connection = previous.copy() if previous else connection
-            if label:
-                connection['displayName'] = label
-            key_path.parent.mkdir(exist_ok=True, mode=0o700)
-            old_key = key_path.read_bytes() if connection != previous and key_path.exists() else None
-            wake.atomic_write(key_path, key.encode())
-            if connection != previous:
-                connections[name] = connection
-                try:
-                    _write(path, connections)
-                except OSError:
-                    if old_key is None:
-                        with suppress(OSError):
-                            key_path.unlink(missing_ok=True)
-                    else:
-                        wake.atomic_write(key_path, old_key)
-                    raise
-    except BlockingIOError:
-        raise ValueError('API 连接正在保存，请稍后重试。') from None
+    with _locked_connections(root) as (path, connections):
+        previous = connections.get(name)
+        if expected_revision == '':
+            if previous is not None or key_path.exists():
+                raise ValueError('此地址已有密钥，请先确认替换。')
+        elif expected_revision is not None and expected_revision != _revision(name, previous, key_path):
+            raise ValueError('API 连接已变化，请重新确认后再保存。')
+        connection = previous.copy() if previous else connection
+        if label:
+            connection['displayName'] = label
+        key_path.parent.mkdir(exist_ok=True, mode=0o700)
+        old_key = key_path.read_bytes() if connection != previous and key_path.exists() else None
+        wake.atomic_write(key_path, key.encode())
+        if connection != previous:
+            connections[name] = connection
+            try:
+                _write(path, connections)
+            except OSError:
+                if old_key is None:
+                    with suppress(OSError):
+                        key_path.unlink(missing_ok=True)
+                else:
+                    wake.atomic_write(key_path, old_key)
+                raise
     return _public(root, connection)
 
 
 def set_probe_config(root, name, probe_model='', probe_reasoning_effort=''):
-    if not isinstance(name, str) or not VALID_NAME.fullmatch(name):
-        raise ValueError('找不到已保存的 API 连接。')
-    model = _probe_model(probe_model)
-    effort = _probe_reasoning_effort(probe_reasoning_effort)
-    path = root / STATE_PATH
-    try:
-        with locked(path.with_suffix('.lock')):
-            connections = _read(path)
-            connection = connections.get(name)
-            if connection is None:
-                raise ValueError('找不到已保存的 API 连接。')
-            changed = False
-            for field, value in (('probeModel', model), ('probeReasoningEffort', effort)):
-                if value != connection.get(field):
-                    if value:
-                        connection[field] = value
-                    else:
-                        connection.pop(field, None)
-                    changed = True
-            if changed:
-                _write(path, connections)
-    except BlockingIOError:
-        raise ValueError('API 连接正在保存，请稍后重试。') from None
-    return _public(root, connection)
+    return _update_fields(
+        root, name,
+        (('probeModel', _probe_model(probe_model)), ('probeReasoningEffort', _probe_reasoning_effort(probe_reasoning_effort))),
+    )
 
 
 def rename(root, name, display_name):
-    label = _display_name(display_name)
-    path = root / STATE_PATH
-    try:
-        with locked(path.with_suffix('.lock')):
-            connections = _read(path)
-            connection = connections.get(name)
-            if connection is None:
-                raise ValueError('找不到已保存的 API 连接。')
-            if label != connection.get('displayName'):
-                if label:
-                    connection['displayName'] = label
-                else:
-                    connection.pop('displayName', None)
-                _write(path, connections)
-    except BlockingIOError:
-        raise ValueError('API 连接正在保存，请稍后重试。') from None
-    return _public(root, connection)
+    return _update_fields(root, name, (('displayName', _display_name(display_name)),), require_valid_name=False)
 
 
 def remove(root, name):
     if not isinstance(name, str) or not VALID_NAME.fullmatch(name):
         raise ValueError('找不到已保存的 API 连接。')
-    path = root / STATE_PATH
-    try:
-        with locked(path.with_suffix('.lock')):
-            connections = _read(path)
-            if name not in connections:
-                raise ValueError('找不到已保存的 API 连接。')
-            removed = connections.pop(name)
-            _write(path, connections)
-            with suppress(OSError):
-                _key_path(root, name).unlink(missing_ok=True)
-            models_dir = root / '.local/state/api-models'
-            if models_dir.is_dir():
-                for artifact in models_dir.glob(f'{name}-*'):
-                    with suppress(OSError):
-                        artifact.unlink()
-    except BlockingIOError:
-        raise ValueError('API 连接正在保存，请稍后重试。') from None
+    with _locked_connections(root) as (path, connections):
+        if name not in connections:
+            raise ValueError('找不到已保存的 API 连接。')
+        removed = connections.pop(name)
+        _write(path, connections)
+        with suppress(OSError):
+            _key_path(root, name).unlink(missing_ok=True)
+        models_dir = root / '.local/state/api-models'
+        if models_dir.is_dir():
+            for artifact in models_dir.glob(f'{name}-*'):
+                with suppress(OSError):
+                    artifact.unlink()
     return _public(root, removed)
 
 

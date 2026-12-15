@@ -27,16 +27,26 @@ final class MenuApp: NSObject, NSApplicationDelegate {
     var panelAppearance: PopoverAppearanceMode {
         preferences.string(forKey: Self.panelAppearanceKey).flatMap(PopoverAppearanceMode.init) ?? .system
     }
-    private var pollTimer: Timer?
+    private var loginBridgeTimer: Timer?
+    private(set) var codexPollTimer: Timer?
+    var codexPollSeconds: Int {
+        QuotaPollInterval.codexSeconds.storedValue(in: preferences) ?? QuotaPollInterval.codexSeconds.defaultValue
+    }
     private var antigravityPollTimer: Timer?
     private var antigravityPollScheduleTask: Task<Void, Never>?
     private var antigravityPollScheduleGeneration: UInt64 = 0
     private(set) var nextScheduledAntigravityPollDate: Date?
     private(set) var nextScheduledAntigravityPollInterval: TimeInterval?
-    static let antigravityPollInterval: TimeInterval = GoogleAntigravityQuotaProvider.defaultAutoRefreshInterval
+    var antigravityPollMinutes: Int {
+        QuotaPollInterval.antigravityMinutes.storedValue(in: preferences) ?? QuotaPollInterval.antigravityMinutes.defaultValue
+    }
+    var configuredAntigravityPollInterval: TimeInterval? {
+        QuotaPollInterval.antigravityMinutes.storedValue(in: preferences).map { TimeInterval($0 * 60) }
+    }
     let antigravityProvider: GoogleAntigravityQuotaProvider
     var agyActionStatus: String?
     var agyFeedbackMessage: String?
+    var agyFeedbackGeneration: UInt64 = 0
     var updatingAgyWakeKey: String?
     var agyWakeFeedback: String?
     var agyActionBusy: Bool { agyActionStatus != nil || switchingAntigravityID != nil }
@@ -70,7 +80,19 @@ final class MenuApp: NSObject, NSApplicationDelegate {
     var python = ""
     var refreshing = false
     var refreshingQuota = false
-    private var codexVisibleRefreshPending = false
+    // Every quota response includes a full status snapshot. Keep only the broadest
+    // follow-up read so an older status reply cannot undo a newer quota reading.
+    private struct CodexRead {
+        enum Scope: Int { case status, current, all }
+        var scope: Scope
+        var force = false
+
+        mutating func include(_ other: Self) {
+            if other.scope.rawValue > scope.rawValue { scope = other.scope }
+            force = force || other.force
+        }
+    }
+    private var pendingCodexRead: CodexRead?
     var quotaRefreshError: String?
     var waking = false
     var updatingSchedule = false
@@ -126,10 +148,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { [weak self] in self?.refreshDesktopCardAccounts() }
         },
         onAntigravityPoolChanged: { [weak self] in self?.updateStatusItemIcon() },
-        onSettingsChanged: { [weak self] in
-            self?.publishPopover()
-            self?.syncAccountManagerModel()
-        },
+        onSettingsChanged: { [weak self] in self?.syncUI() },
         open: { [weak self] tab in self?.openDesktopTab(tab) }
     )
 
@@ -168,7 +187,6 @@ final class MenuApp: NSObject, NSApplicationDelegate {
                 observeCodexPace(snapshot)
                 observeCodexNotifications(snapshot)
                 updateHealthConnections()
-                syncAccountManagerModel()
                 publishPopover()
             }
         }
@@ -221,8 +239,8 @@ final class MenuApp: NSObject, NSApplicationDelegate {
             registry = nil
             agyFeedbackMessage = error.localizedDescription
         }
-        let summaries = registry?.profiles.map { $0.summary(isCurrent: $0.id == registry?.activeProfileID) } ?? []
-        let activeProfile = registry?.profiles.first { $0.id == registry?.activeProfileID }
+        let summaries = registry?.summaries ?? []
+        let activeProfile = registry?.activeProfile
         let provider: GoogleAntigravityQuotaProvider
         if let antigravityProvider {
             provider = antigravityProvider
@@ -236,8 +254,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
                                                  let bridge = self.antigravityStore?.keychain as? SecurityCLIKeychainBridge {
                 bridge.quotaLoginRevision(unchangedSince: savedQuota.fetchedAt)
             } else { nil }
-            let cacheURL = rootURL?.appendingPathComponent(".local/antigravity-quota")
-                .appendingPathComponent(antigravityHexFilename(for: accountID))
+            let cacheURL = rootURL.map { antigravityQuotaCacheURL(root: $0, accountID: accountID) }
             if let cacheURL,
                summaries.count > 1,
                activeProfile?.lastQuotaSnapshot == nil,
@@ -339,26 +356,31 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         apiHealthMonitor.updateConnections(Set((snapshot.apiConnections ?? []).map(\.name)))
     }
 
+    private static let codexWindowSpecs = PopoverQuotaPeriod.allCases.map {
+        (minutes: $0.rawValue, key: $0.paceKey, title: $0.title)
+    }
+    private static let agyWindowSpecs: [(key: String, title: String)] = [("5h", "5h"), ("weekly", "每周")]
+
+    private func forEachAntigravityBucket(in snapshot: AntigravityQuotaSnapshot,
+                                          _ body: (AntigravityPool, String, String, AntigravityQuotaBucket, Double) -> Void) {
+        for pool in AntigravityPool.allCases {
+            guard let group = pool.group(in: snapshot) else { continue }
+            for (window, title) in Self.agyWindowSpecs {
+                guard let bucket = group.primaryBucket(window), let remaining = bucket.remainingPercent else { continue }
+                body(pool, window, title, bucket, remaining)
+            }
+        }
+    }
+
     func observeCodexPace(_ snapshot: Snapshot) {
         var changed = false
         for card in snapshot.cards {
             guard let quota = card.quota, quota.error.isEmpty, let updatedAt = quota.updatedAt else { continue }
-            for window in quota.windows {
-                let name: String
-                if window.minutes == 300 { name = "5h" }
-                else if window.minutes == 10080 { name = "weekly" }
-                else { continue }
-                if paceTracker.record(
-                    service: "codex",
-                    accountID: card.name,
-                    window: name,
-                    remainingPercent: window.remainingPercent,
-                    observedAt: updatedAt,
-                    resetsAt: window.resetsAt,
-                    estimated: false
-                ) {
-                    changed = true
-                }
+            for spec in Self.codexWindowSpecs {
+                guard let window = quota.windows.first(where: { $0.minutes == spec.minutes }) else { continue }
+                if paceTracker.record(service: "codex", accountID: card.name, window: spec.key,
+                                      remainingPercent: window.remainingPercent, observedAt: updatedAt,
+                                      resetsAt: window.resetsAt, estimated: false) { changed = true }
             }
         }
         if changed, let paceCacheURL { paceTracker.save(to: paceCacheURL) }
@@ -374,22 +396,10 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         guard !accountID.isEmpty else { return }
         var changed = false
         let observedAt = snapshot.fetchedAt.timeIntervalSince1970
-        for pool in AntigravityPool.allCases {
-            guard let group = pool.group(in: snapshot) else { continue }
-            for window in ["5h", "weekly"] {
-                guard let bucket = group.primaryBucket(window), let remaining = bucket.remainingPercent else { continue }
-                if paceTracker.record(
-                    service: "antigravity",
-                    accountID: accountID,
-                    window: "\(pool.wakeKey):\(window)",
-                    remainingPercent: remaining,
-                    observedAt: observedAt,
-                    resetsAt: bucket.resetTime?.timeIntervalSince1970,
-                    estimated: false
-                ) {
-                    changed = true
-                }
-            }
+        forEachAntigravityBucket(in: snapshot) { pool, window, _, bucket, remaining in
+            if paceTracker.record(service: "antigravity", accountID: accountID, window: "\(pool.wakeKey):\(window)",
+                                  remainingPercent: remaining, observedAt: observedAt,
+                                  resetsAt: bucket.resetTime?.timeIntervalSince1970, estimated: false) { changed = true }
         }
         if changed, let paceCacheURL { paceTracker.save(to: paceCacheURL) }
     }
@@ -398,40 +408,24 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         var result: [String: QuotaPaceForecast] = [:]
         for card in snapshot.cards {
             guard let quota = card.quota, quota.error.isEmpty else { continue }
-            for (minutes, name) in [(300, "5h"), (10080, "weekly")] {
-                guard let window = quota.windows.first(where: { $0.minutes == minutes }) else { continue }
-                if window.estimatedReset(updatedAt: quota.updatedAt, now: now) { continue }
-                if let forecast = paceTracker.forecast(
-                    service: "codex",
-                    accountID: card.name,
-                    window: name,
-                    currentPercent: window.remainingPercent,
-                    resetsAt: window.resetsAt,
-                    now: now
-                ) {
-                    result[QuotaPaceTracker.seriesKey(service: "codex", accountID: card.name, window: name)] = forecast
-                }
+            for spec in Self.codexWindowSpecs {
+                guard let window = quota.windows.first(where: { $0.minutes == spec.minutes }),
+                      !window.estimatedReset(updatedAt: quota.updatedAt, now: now),
+                      let forecast = paceTracker.forecast(service: "codex", accountID: card.name, window: spec.key,
+                                                          currentPercent: window.remainingPercent,
+                                                          resetsAt: window.resetsAt, now: now) else { continue }
+                result[QuotaPaceTracker.seriesKey(service: "codex", accountID: card.name, window: spec.key)] = forecast
             }
         }
         if let snap = antigravityState?.snapshot {
             let accountID = antigravityPaceAccountID(for: snap)
-            for pool in AntigravityPool.allCases {
-                guard let group = pool.group(in: snap) else { continue }
-                for window in ["5h", "weekly"] {
-                    guard let bucket = group.primaryBucket(window),
-                          !bucket.estimatedReset(fetchedAt: snap.fetchedAt, now: now),
-                          let remaining = bucket.remainingPercent else { continue }
-                    let keyName = "\(pool.wakeKey):\(window)"
-                    if let forecast = paceTracker.forecast(
-                        service: "antigravity",
-                        accountID: accountID,
-                        window: keyName,
-                        currentPercent: remaining,
-                        resetsAt: bucket.resetTime?.timeIntervalSince1970,
-                        now: now
-                    ) {
-                        result[QuotaPaceTracker.seriesKey(service: "antigravity", accountID: accountID, window: keyName)] = forecast
-                    }
+            forEachAntigravityBucket(in: snap) { pool, window, _, bucket, remaining in
+                guard !bucket.estimatedReset(fetchedAt: snap.fetchedAt, now: now) else { return }
+                let keyName = "\(pool.wakeKey):\(window)"
+                if let forecast = paceTracker.forecast(service: "antigravity", accountID: accountID, window: keyName,
+                                                       currentPercent: remaining,
+                                                       resetsAt: bucket.resetTime?.timeIntervalSince1970, now: now) {
+                    result[QuotaPaceTracker.seriesKey(service: "antigravity", accountID: accountID, window: keyName)] = forecast
                 }
             }
         }
@@ -515,11 +509,11 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         providerStatusMonitor.start()
         render()
         pollQuotas()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
+        loginBridgeTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            guard let self else { return }
             self.loginBridge.start(root: self.root, python: self.python)
-            self.pollQuotas()
         }
+        scheduleCodexPollTimer()
         pollAntigravityQuota()
     }
 
@@ -541,13 +535,16 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         show()
     }
 
-    private func pollQuotas() {
-        guard !systemAsleep else { return }
-        if refreshingQuota || switchingAccount != nil || waking || handlingBankedReset {
-            refresh()
-        } else {
-            refreshQuota(currentOnly: !popover.isShown)
+    func scheduleCodexPollTimer() {
+        codexPollTimer?.invalidate()
+        codexPollTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(codexPollSeconds), repeats: true) { [weak self] _ in
+            self?.pollQuotas()
         }
+    }
+
+    private func pollQuotas() {
+        guard !systemAsleep, !refreshingQuota else { return }
+        refreshQuota(currentOnly: !popover.isShown)
     }
 
     func pollAntigravityQuota() {
@@ -574,7 +571,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         let generation = antigravityPollScheduleGeneration
         antigravityPollScheduleTask = Task { @MainActor [weak self, antigravityProvider] in
             guard let self else { return }
-            let due = await antigravityProvider.nextAutomaticPollDate()
+            let due = await antigravityProvider.nextAutomaticPollDate(interval: self.configuredAntigravityPollInterval)
             let currentNow = await antigravityProvider.currentTime()
             guard generation == self.antigravityPollScheduleGeneration,
                   !Task.isCancelled,
@@ -604,10 +601,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
     private func refreshDesktopCardAccounts() {
         guard !systemAsleep else { return }
         let page = desktopCard.visiblePage
-        if !page.codex.isEmpty {
-            if refreshingQuota { codexVisibleRefreshPending = true }
-            else { refreshQuota(currentOnly: true) }
-        }
+        if !page.codex.isEmpty { refreshQuota(currentOnly: true) }
     }
 
     func dismissPanel() { panelHost.close() }
@@ -627,7 +621,6 @@ final class MenuApp: NSObject, NSApplicationDelegate {
             dismissPanel()
         } else {
             show()
-            refresh()
         }
     }
 
@@ -663,7 +656,8 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         DistributedNotificationCenter.default().removeObserver(self)
         resetTimer?.invalidate()
-        pollTimer?.invalidate()
+        loginBridgeTimer?.invalidate()
+        codexPollTimer?.invalidate()
         invalidateAntigravityPollTimer()
         antigravityRefreshTask?.cancel()
         agyEnrollTask?.cancel()
@@ -706,6 +700,10 @@ final class MenuApp: NSObject, NSApplicationDelegate {
     func render() {
         scheduleResetDisplay()
         publishPopover()
+    }
+
+    func syncUI(render shouldRender: Bool = false) {
+        if shouldRender { render() } else { publishPopover() }
     }
 
     func publishPopover() {
@@ -770,6 +768,9 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         data.codexRecommendation = computeCodexRecommendation(for: data)
         data.providerStatuses = providerStatusMonitor.statuses
         panelModel.data = data
+        // The view model applies the user's account order on assignment.
+        data = panelModel.data
+        syncAccountManagerModel()
         let now = Date()
         let card = LimitArcWidgetSnapshot(popover: data, now: now)
         updateStatusItemIcon(now: now)
@@ -861,18 +862,21 @@ final class MenuApp: NSObject, NSApplicationDelegate {
     }
 
     private func computeCodexRecommendation(for data: PopoverData, now: Date = Date()) -> SmartSwitchRecommendation? {
-        guard snapshot.currentIsAPI != true, let currentID = snapshot.currentName else { return nil }
-        let candidates: [SmartSwitchCandidate] = snapshot.deduplicatedCards.map { card in
-            let quota = card.quota
-            let five = quota?.windows.first(where: { $0.minutes == 300 })
-            let week = quota?.windows.first(where: { $0.minutes == 10080 })
+        guard !refreshingQuota, quotaRefreshError == nil, snapshot.currentIsAPI != true,
+              let currentID = snapshot.currentName else { return nil }
+        let candidates: [SmartSwitchCandidate] = snapshot.deduplicatedCards.compactMap { card in
+            guard let quota = card.quota, !quota.stale, let updatedAt = quota.updatedAt,
+                  !quota.windows.contains(where: { $0.estimatedReset(updatedAt: updatedAt, now: now) }),
+                  !quota.windows.contains(where: { $0.minutes == 43_200 && $0.remainingPercent <= 0 }) else { return nil }
+            let five = quota.windows.first(where: { $0.minutes == 300 })
+            let week = quota.windows.first(where: { $0.minutes == 10080 })
             return SmartSwitchCandidate(
                 id: card.name,
                 title: data.codexTitle(card),
-                fiveHourPercent: five?.displayedPercent(updatedAt: quota?.updatedAt, now: now),
-                weeklyPercent: week?.displayedPercent(updatedAt: quota?.updatedAt, now: now),
-                hasError: !(quota?.error.isEmpty ?? true),
-                updatedAt: quota?.updatedAt,
+                fiveHourPercent: five?.remainingPercent,
+                weeklyPercent: week?.remainingPercent,
+                hasError: !quota.error.isEmpty,
+                updatedAt: updatedAt,
                 resetsAt: five?.resetsAt
             )
         }
@@ -923,7 +927,6 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         refreshEmeraldWeek()
         observeEmeraldNotifications()
         if statisticsWindow?.isVisible == true { statisticsModel?.refresh() }
-        syncAccountManagerModel()
         publishPopover()
     }
 
@@ -978,8 +981,7 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         invalidateAntigravityPollTimer()
         if agyRefreshingAutomatically {
             invalidateAntigravityRefresh()
-            publishPopover()
-            syncAccountManagerModel()
+            syncUI()
         }
     }
 
@@ -1073,58 +1075,59 @@ final class MenuApp: NSObject, NSApplicationDelegate {
     }
 
     func refreshQuota(force: Bool = false, currentOnly: Bool = false) {
-        guard !refreshingQuota, switchingAccount == nil, !waking, !handlingBankedReset else { return }
-        let generation = identityGeneration
-        refreshingQuota = true
-        render()
-        var arguments = force ? ["--force"] : []
-        if currentOnly {
-            arguments += desktopCard.visiblePage.codex.map { "--visible-account=\($0.id)" }
-        }
-        backend(currentOnly ? "quota-current" : "quota-refresh", arguments: arguments) { code, output in
-            self.refreshingQuota = false
-            let repeatForVisible = self.codexVisibleRefreshPending
-            self.codexVisibleRefreshPending = false
-            guard generation == self.identityGeneration else {
-                self.refreshQuota(currentOnly: true)
-                return
-            }
-            self.withBatchedPublish {
-                if code == 0, let data = output.data(using: .utf8),
-                   let value = try? JSONDecoder().decode(Snapshot.self, from: data) {
-                    self.snapshot = value
-                    self.quotaRefreshError = nil
-                } else {
-                    self.message = "额度暂时无法更新，请稍后重试。"
-                    self.quotaRefreshError = self.message
-                }
-                self.render()
-            }
-            if repeatForVisible && !self.systemAsleep && !self.desktopCard.visiblePage.codex.isEmpty {
-                self.refreshQuota(currentOnly: true)
-            }
-        }
+        readCodexSnapshot(.init(scope: currentOnly ? .current : .all, force: force))
     }
 
     func refresh() {
-        guard !refreshing, switchingAccount == nil else { return }
+        readCodexSnapshot(.init(scope: .status))
+    }
+
+    private func readCodexSnapshot(_ request: CodexRead) {
+        guard switchingAccount == nil else { return }
+        let read = waking || handlingBankedReset ? CodexRead(scope: .status) : request
+        if refreshing || refreshingQuota {
+            if pendingCodexRead == nil { pendingCodexRead = read }
+            else { pendingCodexRead?.include(read) }
+            return
+        }
         let generation = identityGeneration
-        refreshing = true
-        backend("status") { code, output in
+        refreshing = read.scope == .status
+        refreshingQuota = read.scope != .status
+        if refreshingQuota { render() }
+        let action: String
+        var arguments = read.force ? ["--force"] : []
+        switch read.scope {
+        case .status:
+            action = "status"
+        case .current:
+            action = "quota-current"
+            arguments += desktopCard.visiblePage.codex.map { "--visible-account=\($0.id)" }
+        case .all:
+            action = "quota-refresh"
+        }
+        backend(action, arguments: arguments) { code, output in
             self.refreshing = false
-            guard generation == self.identityGeneration else {
-                self.refresh()
-                return
-            }
-            self.withBatchedPublish {
-                if code == 0, let data = output.data(using: .utf8),
-                   let value = try? JSONDecoder().decode(Snapshot.self, from: data) {
-                    self.snapshot = value
-                } else if !self.authorizing {
-                    self.message = "暂时无法读取账户，请重新打开卡片重试。"
+            self.refreshingQuota = false
+            var next = self.pendingCodexRead
+            self.pendingCodexRead = nil
+            if generation != self.identityGeneration {
+                next = next ?? CodexRead(scope: read.scope == .status ? .status : .current)
+            } else {
+                self.withBatchedPublish {
+                    if code == 0, let value = try? JSONDecoder().decode(Snapshot.self, from: Data(output.utf8)) {
+                        self.snapshot = value
+                        if read.scope != .status { self.quotaRefreshError = nil }
+                    } else if read.scope != .status {
+                        self.message = "额度暂时无法更新，请稍后重试。"
+                        self.quotaRefreshError = self.message
+                        next = next ?? CodexRead(scope: .status)
+                    } else if !self.authorizing {
+                        self.message = "暂时无法读取账户，请重新打开卡片重试。"
+                    }
+                    self.render()
                 }
-                self.render()
             }
+            if let next, !self.systemAsleep { self.readCodexSnapshot(next) }
         }
     }
 
@@ -1206,6 +1209,22 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         }
     }
 
+    func setCodexPollSeconds(_ seconds: Int) {
+        let setting = QuotaPollInterval.codexSeconds
+        guard setting.range.contains(seconds), seconds != codexPollSeconds else { return }
+        preferences.set(seconds, forKey: setting.key)
+        scheduleCodexPollTimer()
+        syncAccountManagerModel()
+    }
+
+    func setAntigravityPollMinutes(_ minutes: Int) {
+        let setting = QuotaPollInterval.antigravityMinutes
+        guard setting.range.contains(minutes), minutes != antigravityPollMinutes else { return }
+        preferences.set(minutes, forKey: setting.key)
+        scheduleAntigravityPollTimer()
+        syncAccountManagerModel()
+    }
+
     func setAntigravityAutoPoll(_ enabled: Bool) {
         let manualOnly = !enabled
         guard manualOnly != antigravityManualRefreshOnly else { return }
@@ -1235,28 +1254,8 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         syncAccountManagerModel()
     }
 
-    func setNotificationsEnabled(_ enabled: Bool) {
-        notificationManager.update { $0.enabled = enabled }
-        syncAccountManagerModel()
-    }
-
-    func setNotifyLowQuota(_ enabled: Bool) {
-        notificationManager.update { $0.lowQuota = enabled }
-        syncAccountManagerModel()
-    }
-
-    func setNotifyResetRecovery(_ enabled: Bool) {
-        notificationManager.update { $0.resetRecovery = enabled }
-        syncAccountManagerModel()
-    }
-
-    func setNotifyWakeFailures(_ enabled: Bool) {
-        notificationManager.update { $0.wakeFailures = enabled }
-        syncAccountManagerModel()
-    }
-
-    func setNotifyEmeraldOutage(_ enabled: Bool) {
-        notificationManager.update { $0.emeraldOutage = enabled }
+    func updateNotificationSetting(_ keyPath: WritableKeyPath<NotificationPreferences, Bool>, _ enabled: Bool) {
+        notificationManager.update { $0[keyPath: keyPath] = enabled }
         syncAccountManagerModel()
     }
 
@@ -1267,29 +1266,18 @@ final class MenuApp: NSObject, NSApplicationDelegate {
            let card = snapshot.cards.first(where: { $0.name == current }),
            let quota = card.quota, quota.error.isEmpty {
             let label = card.displayName?.isEmpty == false ? card.displayName! : (card.email.components(separatedBy: "@").first ?? card.name)
-            var inputs: [QuotaAlertInput] = []
-            for (minutes, key, title) in [(300, "5h", "5h"), (10080, "weekly", "每周")] {
-                if let window = quota.windows.first(where: { $0.minutes == minutes }) {
-                    inputs.append(QuotaAlertInput(
-                        service: "Codex",
-                        accountKey: card.name,
-                        accountLabel: label,
-                        windowKey: key,
-                        windowLabel: title,
-                        percent: window.remainingPercent,
-                        resetsAt: window.resetsAt,
-                        estimated: window.estimatedReset(updatedAt: quota.updatedAt, now: now)
-                    ))
-                }
+            let inputs = Self.codexWindowSpecs.compactMap { spec -> QuotaAlertInput? in
+                guard let window = quota.windows.first(where: { $0.minutes == spec.minutes }) else { return nil }
+                return QuotaAlertInput(service: "Codex", accountKey: card.name, accountLabel: label,
+                                       windowKey: spec.key, windowLabel: spec.title, percent: window.remainingPercent,
+                                       resetsAt: window.resetsAt, estimated: window.estimatedReset(updatedAt: quota.updatedAt, now: now))
             }
             notificationManager.observeQuotas(inputs, now: now)
         }
-        var wakeInputs: [WakePeriodAlertInput] = []
-        for period in snapshot.today?.periods ?? [] {
-            wakeInputs.append(WakePeriodAlertInput(service: "Codex", periodTime: period.time, state: period.state, text: period.text))
-        }
-        for period in snapshot.agyWake?.today?.periods ?? [] {
-            wakeInputs.append(WakePeriodAlertInput(service: "Antigravity", periodTime: period.time, state: period.state, text: period.text))
+        let wakeInputs = (snapshot.today?.periods ?? []).map {
+            WakePeriodAlertInput(service: "Codex", periodTime: $0.time, state: $0.state, text: $0.text)
+        } + (snapshot.agyWake?.today?.periods ?? []).map {
+            WakePeriodAlertInput(service: "Antigravity", periodTime: $0.time, state: $0.state, text: $0.text)
         }
         notificationManager.observeWakePeriods(wakeInputs, now: now)
     }
@@ -1300,21 +1288,11 @@ final class MenuApp: NSObject, NSApplicationDelegate {
         let now = Date()
         let label = antigravityProfiles.first { $0.id == accountID }?.effectiveTitle ?? "当前 CLI"
         var inputs: [QuotaAlertInput] = []
-        for pool in AntigravityPool.allCases {
-            guard let group = pool.group(in: snapshot) else { continue }
-            for (window, title) in [("5h", "\(pool.title) 5h"), ("weekly", "\(pool.title) 每周")] {
-                guard let bucket = group.primaryBucket(window), let remaining = bucket.remainingPercent else { continue }
-                inputs.append(QuotaAlertInput(
-                    service: "Antigravity",
-                    accountKey: accountID,
-                    accountLabel: label,
-                    windowKey: "\(pool.wakeKey):\(window)",
-                    windowLabel: title,
-                    percent: remaining,
-                    resetsAt: bucket.resetTime?.timeIntervalSince1970,
-                    estimated: bucket.estimatedReset(fetchedAt: snapshot.fetchedAt, now: now)
-                ))
-            }
+        forEachAntigravityBucket(in: snapshot) { pool, window, title, bucket, remaining in
+            inputs.append(QuotaAlertInput(service: "Antigravity", accountKey: accountID, accountLabel: label,
+                                          windowKey: "\(pool.wakeKey):\(window)", windowLabel: "\(pool.title) \(title)",
+                                          percent: remaining, resetsAt: bucket.resetTime?.timeIntervalSince1970,
+                                          estimated: bucket.estimatedReset(fetchedAt: snapshot.fetchedAt, now: now)))
         }
         notificationManager.observeQuotas(inputs, now: now)
     }

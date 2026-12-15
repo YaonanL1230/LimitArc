@@ -1,6 +1,21 @@
 import AppKit
 import SwiftUI
 
+struct QuotaPollInterval {
+    static let codexSeconds = Self(key: "codexPollSeconds", range: 30...86_400, defaultValue: 30)
+    static let antigravityMinutes = Self(key: "antigravityPollMinutes", range: 1...1_440,
+                                        defaultValue: Int(GoogleAntigravityQuotaProvider.defaultAutoRefreshInterval / 60))
+
+    let key: String
+    let range: ClosedRange<Int>
+    let defaultValue: Int
+
+    func storedValue(in preferences: UserDefaults) -> Int? {
+        guard let value = preferences.object(forKey: key) as? Int, range.contains(value) else { return nil }
+        return value
+    }
+}
+
 enum AccountDisplayGroup: String, CaseIterable {
     case chatgpt, antigravity, api
 }

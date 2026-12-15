@@ -46,8 +46,7 @@ struct PopoverAccountDetails: View {
 
     private func codexAccount(_ account: AccountCard) -> some View {
         let quota = PopoverQuotaPair(codex: account.quota, now: now)
-        var identity = codexIdentity(account)
-        identity.tier = account.plan
+        let identity = codexIdentity(account)
         return accountBlock(identity, identifier: "codex-account-\(account.name)", canSwitch: data.canSwitchCodex,
                             switchAccount: { model.onAction(.selectConnection(account.name)) },
                             rename: .renameCodex(account.name), canRename: data.canRenameCodex) {
@@ -57,10 +56,13 @@ struct PopoverAccountDetails: View {
                         resetBadgeLabel(bank).hidden().accessibilityHidden(true)
                     }
                 }
-                PopoverInlineQuota(period: .fiveHour, reading: quota.fiveHour, now: now,
-                                   pace: data.pace(service: "codex", accountID: account.name, window: "5h"))
-                PopoverInlineQuota(period: .weekly, reading: quota.weekly, now: now,
-                                   pace: data.pace(service: "codex", accountID: account.name, window: "weekly"))
+                if quota.reportedPeriods.isEmpty {
+                    note("尚无额度数据")
+                }
+                ForEach(quota.reportedPeriods, id: \.self) { period in
+                    PopoverQuotaBarRow(layout: .inline(nil), period: period, reading: quota[period], now: now,
+                                       pace: data.pace(service: "codex", accountID: account.name, window: period.paceKey))
+                }
             }
         }
         // The badge is a sibling of the switch button, with its own hit area.
@@ -73,26 +75,28 @@ struct PopoverAccountDetails: View {
         }
     }
 
+    @ViewBuilder
     private var antigravity: some View {
         let profiles = data.antigravityProfiles
         let unlinkedQuota = data.antigravityState?.usableSnapshot?.isUnlinked == true
         let isAuthenticated = data.antigravityState?.showsCachedSnapshot == true
             || (data.antigravityState?.status != .authenticationRequired && data.antigravityState?.status != .cliUnavailable)
         if profiles.isEmpty {
-            return AnyView(antigravityCurrentSessionCard(profile: nil, showCurrentBadge: isAuthenticated))
-        }
-        return AnyView(VStack(alignment: .leading, spacing: Self.accountSpacing) {
-            if unlinkedQuota || !profiles.contains(where: \.isCurrent) {
-                antigravityCurrentSessionCard(profile: nil, showCurrentBadge: isAuthenticated)
-            }
-            ForEach(profiles) { profile in
-                if profile.isCurrent && !unlinkedQuota {
-                    antigravityCurrentSessionCard(profile: profile, showCurrentBadge: true)
-                } else {
-                    antigravityInactiveCard(profile: profile)
+            antigravityCurrentSessionCard(profile: nil, showCurrentBadge: isAuthenticated)
+        } else {
+            VStack(alignment: .leading, spacing: Self.accountSpacing) {
+                if unlinkedQuota || !profiles.contains(where: \.isCurrent) {
+                    antigravityCurrentSessionCard(profile: nil, showCurrentBadge: isAuthenticated)
+                }
+                ForEach(profiles) { profile in
+                    if profile.isCurrent && !unlinkedQuota {
+                        antigravityCurrentSessionCard(profile: profile, showCurrentBadge: true)
+                    } else {
+                        antigravityInactiveCard(profile: profile)
+                    }
                 }
             }
-        })
+        }
     }
 
     private func antigravityCurrentSessionCard(profile: AntigravityProfileSummary?, showCurrentBadge: Bool) -> some View {
@@ -168,40 +172,39 @@ struct PopoverAccountDetails: View {
         .padding(.horizontal, -PopoverLayout.rowInset)
     }
 
-    private func antigravityAlertBanner(
-        message: String,
-        help: String? = nil,
-        actionTitle: String? = nil,
-        actionID: String? = nil,
-        canAct: Bool = true,
-        action: (() -> Void)? = nil
-    ) -> some View {
+    private func cautionBanner<Trailing: View>(icon: String, message: String, help: String? = nil,
+                                               @ViewBuilder trailing: () -> Trailing) -> some View {
         let tint = Color(nsColor: PopoverStatusColor.caution)
         return HStack(spacing: 6) {
-            Image(systemName: "exclamationmark.triangle.fill")
+            Image(systemName: icon)
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(tint)
                 .accessibilityHidden(true)
             Text(message)
                 .font(.system(size: 10.5))
-                .lineLimit(1)
-                .truncationMode(.tail)
+                .lineLimit(1).truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            trailing()
+        }
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(tint.opacity(0.24), lineWidth: 0.75))
+        .help(help ?? message)
+    }
+
+    private func antigravityAlertBanner(message: String, help: String? = nil, actionTitle: String? = nil,
+                                        actionID: String? = nil, canAct: Bool = true,
+                                        action: (() -> Void)? = nil) -> some View {
+        cautionBanner(icon: "exclamationmark.triangle.fill", message: message, help: help) {
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
                     .font(.system(size: 10.5, weight: .semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
                     .buttonStyle(PopoverButtonStyle())
                     .disabled(!canAct)
                     .accessibilityIdentifier(actionID ?? "antigravity-alert-action")
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(tint.opacity(0.24), lineWidth: 0.75))
-        .help(help ?? message)
     }
 
     private func antigravityInactiveCard(profile: AntigravityProfileSummary) -> some View {
@@ -212,11 +215,11 @@ struct PopoverAccountDetails: View {
             current: false,
             google: true,
             issue: nil,
-            tier: AntigravityQuotaPresentation.formattedTierLabel(cached?.subscriptionTier),
+            tier: AntigravityQuotaPresentation.formattedTierLabel(profile.lastQuotaSnapshot?.subscriptionTier),
             switching: data.switchingAntigravityID == profile.id
         )
         let cardID = "antigravity-account-\(profile.id)"
-        let canSwitch = data.canSwitchAntigravity && !profile.isCurrent
+        let canSwitch = data.canSwitchAntigravity && !profile.isCurrentLogin(in: data.antigravityState)
         let switchAction: (() -> Void)? = canSwitch
             ? { model.onAction(.selectAntigravityAccount(profile.id)) }
             : nil
@@ -249,19 +252,8 @@ struct PopoverAccountDetails: View {
     }
 
     private func smartSwitchBanner(_ recommendation: SmartSwitchRecommendation,
-                                   canSwitch: Bool,
-                                   action: @escaping () -> Void) -> some View {
-        let tint = Color(nsColor: PopoverStatusColor.caution)
-        return HStack(spacing: 6) {
-            Image(systemName: "arrow.triangle.2.circlepath")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(tint)
-                .accessibilityHidden(true)
-            Text(recommendation.summaryText)
-                .font(.system(size: 10.5))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                                   canSwitch: Bool, action: @escaping () -> Void) -> some View {
+        cautionBanner(icon: "arrow.triangle.2.circlepath", message: recommendation.summaryText) {
             Button("一键切换", action: action)
                 .font(.system(size: 10.5, weight: .semibold))
                 .buttonStyle(PopoverButtonStyle())
@@ -280,10 +272,6 @@ struct PopoverAccountDetails: View {
             .accessibilityLabel("忽略切换建议")
             .accessibilityIdentifier("smart-switch-dismiss-\(recommendation.service)")
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(tint.opacity(0.24), lineWidth: 0.75))
         .accessibilityIdentifier("smart-switch-banner-\(recommendation.service)")
     }
 
@@ -291,7 +279,7 @@ struct PopoverAccountDetails: View {
         let issue = account.quota.flatMap { $0.error.isEmpty ? nil : $0.error }
         return PopoverAccountIdentity(title: data.codexTitle(account), email: account.email,
                                       current: data.activeCodexName == account.name, issue: issue,
-                                      switching: data.switchingConnection == account.name)
+                                      tier: account.plan, switching: data.switchingConnection == account.name)
     }
 
     private func accountBlock<Content: View>(_ identity: PopoverAccountIdentity, identifier: String, canSwitch: Bool,
@@ -357,6 +345,28 @@ struct PopoverAccountDetails: View {
         .accessibilityIdentifier("popover-reset-cards-\(account.name)")
     }
 
+    private struct PoolReading: Identifiable {
+        let group: AntigravityQuotaGroup
+        let quota: PopoverQuotaPair
+        let pool: AntigravityPool?
+        var id: AntigravityQuotaGroup.ID { group.id }
+    }
+
+    private func reportedGroups(_ snapshot: AntigravityQuotaSnapshot?, at time: Date) -> [PoolReading] {
+        guard let snapshot else { return [] }
+        return snapshot.groups.compactMap { group in
+            let quota = PopoverQuotaPair(group: group, fetchedAt: snapshot.fetchedAt, now: time)
+            guard !quota.readings.isEmpty else { return nil }
+            return PoolReading(group: group, quota: quota, pool: AntigravityPool(groupName: group.name))
+        }
+    }
+
+    private func compactPools(_ groups: [PoolReading]) -> Bool {
+        groups.count <= 2 && Set(groups.compactMap(\.pool)).count == groups.count
+            && groups.allSatisfy { $0.quota.additionalBuckets.isEmpty }
+    }
+
+    @ViewBuilder
     private func poolSections(
         _ snapshot: AntigravityQuotaSnapshot?,
         profileID: String? = nil,
@@ -364,39 +374,48 @@ struct PopoverAccountDetails: View {
         includePace: Bool = true
     ) -> some View {
         let effectiveNow = readingTime ?? now
+        let groups = reportedGroups(snapshot, at: effectiveNow)
         let accountID = snapshot?.quotaAccountID(fallbackProfileID: profileID) ?? AntigravityQuotaSnapshot.currentAccountID
-        return HStack(alignment: .center, spacing: 8) {
-            ForEach(AntigravityPool.allCases, id: \.self) { pool in
-                if pool != AntigravityPool.allCases.first {
-                    Rectangle()
-                        .fill(Color(nsColor: .separatorColor).opacity(0.4))
-                        .frame(width: 0.5, height: 36)
-                        .accessibilityHidden(true)
-                }
-
-                let reading = PopoverQuotaPair(pool: pool, quota: snapshot, now: effectiveNow)
-                HStack(alignment: .center, spacing: 5) {
-                    PopoverBrandIcon(brand: .pool(pool), size: 13, fallback: "diamond")
-                        .foregroundStyle(.secondary)
-                        .help(pool.group(in: snapshot)?.description ?? pool.title)
-                    VStack(spacing: 6) {
-                        PopoverCompactPoolQuota(
-                            period: .fiveHour,
-                            reading: reading.fiveHour,
-                            now: now,
-                            pool: pool,
-                            pace: includePace ? data.pace(service: "antigravity", accountID: accountID, window: "\(pool.wakeKey):5h") : nil
-                        )
-                        PopoverCompactPoolQuota(
-                            period: .weekly,
-                            reading: reading.weekly,
-                            now: now,
-                            pool: pool,
-                            pace: includePace ? data.pace(service: "antigravity", accountID: accountID, window: "\(pool.wakeKey):weekly") : nil
-                        )
+        if groups.isEmpty {
+            note("暂无模型额度")
+        } else if compactPools(groups) {
+            HStack(alignment: .center, spacing: 8) {
+                ForEach(groups) { group in
+                    if group.id != groups.first?.id {
+                        Divider().accessibilityHidden(true)
+                    }
+                    if let pool = group.pool {
+                        HStack(spacing: 5) {
+                            PopoverBrandIcon(brand: .pool(pool), size: 13, fallback: "diamond")
+                                .help(group.group.description ?? group.group.name)
+                            poolRows(group, layout: .compact(pool), accountID: accountID, includePace: includePace, now: effectiveNow)
+                        }
+                        .frame(maxWidth: .infinity)
                     }
                 }
-                .frame(maxWidth: .infinity)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(groups) { group in
+                    Text(group.group.name).font(.system(size: 11, weight: .medium))
+                    poolRows(group, layout: .inline(group.pool), accountID: accountID, includePace: includePace, now: effectiveNow)
+                }
+            }
+        }
+    }
+
+    private func poolRows(_ group: PoolReading, layout: PopoverQuotaBarRow.Layout,
+                          accountID: String, includePace: Bool, now: Date) -> some View {
+        VStack(spacing: 6) {
+            ForEach(group.quota.reportedPeriods, id: \.self) { period in
+                let pace = includePace ? group.pool.flatMap {
+                    data.pace(service: "antigravity", accountID: accountID, window: "\($0.wakeKey):\(period.paceKey)")
+                } : nil
+                PopoverQuotaBarRow(layout: layout, period: period, reading: group.quota[period], now: now, pace: pace)
+            }
+            ForEach(group.quota.additionalBuckets) { bucket in
+                PopoverQuotaBarRow(layout: layout, period: nil, customTitle: bucket.windowTitle,
+                                   reading: .init(percent: bucket.remainingPercent, reset: bucket.resetTime), now: now)
             }
         }
     }
@@ -515,7 +534,18 @@ struct PopoverAccountDetails: View {
                     let action: (() -> Void)? = data.canSwitchCodex && !identity.current
                         ? { model.onAction(.selectConnection(account.name)) } : nil
                     overviewAccount(identity, identifier: "overview-codex-account-\(account.name)", action: action) {
-                        quotaSummary(PopoverQuotaPair(codex: account.quota, now: now))
+                        let quota = PopoverQuotaPair(codex: account.quota, now: now)
+                        HStack(spacing: 5) {
+                            if quota.reportedPeriods.isEmpty {
+                                Text("–").foregroundStyle(.secondary)
+                            }
+                            ForEach(quota.reportedPeriods, id: \.self) { period in
+                                Text(period.title).font(.system(size: 10)).foregroundStyle(.secondary)
+                                summaryPercent(quota[period])
+                            }
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(quota.reportedPeriods.isEmpty ? "尚无额度数据" : quota.reportedSummary)
                     }
                 }
                 if let emerald = data.emerald.connection { overviewEmeraldRow(emerald) }
@@ -529,82 +559,36 @@ struct PopoverAccountDetails: View {
                 let unlinkedQuota = usableAgySnapshot?.isUnlinked == true
                 if profiles.isEmpty || profiles.count == 1 && profiles[0].isCurrent && !unlinkedQuota {
                     let single = profiles.first
-                    let title = single?.effectiveTitle ?? "当前登录"
-                    let rowID = single.map { "overview-antigravity-account-\($0.id)" } ?? "overview-antigravity-account-cli"
-                    if state?.lastError == .providerRestricted {
-                        overviewAccount(PopoverAccountIdentity(title: title, email: data.antigravityEmail(for: single), google: true,
-                                                               issue: presentation.connectionStatus.help,
-                                                               tier: presentation.subscriptionTierLabel),
-                                        identifier: rowID,
-                                        action: { model.select(.antigravity) }) {
-                            Text("自动请求已暂停")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.orange)
-                        }
-                    } else if let quota = usableAgySnapshot {
-                        overviewAccount(PopoverAccountIdentity(title: title, email: data.antigravityEmail(for: single), google: true,
-                                                               issue: state?.lastError == nil ? nil : presentation.connectionStatus.help,
-                                                               tier: presentation.subscriptionTierLabel),
-                                        identifier: rowID,
-                                        action: { model.select(.antigravity) }) {
-                            poolSummary(quota)
-                        }
-                    } else if let single {
-                        overviewAccount(PopoverAccountIdentity(title: single.effectiveTitle, email: data.antigravityEmail(for: single), google: true,
-                                                               issue: presentation.emptyListMessage),
-                                        identifier: rowID,
-                                        action: { model.select(.antigravity) }) {
-                            Text("点击刷新")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
+                    if state?.lastError == .providerRestricted || usableAgySnapshot != nil || single != nil {
+                        overviewCurrentAntigravityRow(profile: single, currentBadge: false, state: state,
+                                                      presentation: presentation, fallbackText: "点击刷新")
                     } else {
                         note(data.antigravityActionStatus ?? presentation.emptyListMessage)
                     }
                 } else {
                     if let quota = usableAgySnapshot, unlinkedQuota || !profiles.contains(where: \.isCurrent) {
-                        overviewAccount(PopoverAccountIdentity(title: "当前登录", email: data.antigravityEmail(for: nil), google: true),
+                        overviewAccount(PopoverAccountIdentity(title: "当前登录", email: data.antigravityEmail(for: nil), google: true,
+                                                               tier: presentation.subscriptionTierLabel),
                                         identifier: "overview-antigravity-account-cli",
                                         action: { model.select(.antigravity) }) {
                             poolSummary(quota)
                         }
                     }
                     ForEach(profiles) { profile in
-                        let rowID = "overview-antigravity-account-\(profile.id)"
                         if profile.isCurrent && !unlinkedQuota {
-                            let identity = PopoverAccountIdentity(
-                                title: profile.effectiveTitle,
-                                email: data.antigravityEmail(for: profile),
-                                current: true,
-                                google: true,
-                                issue: state?.lastError == nil ? nil : presentation.connectionStatus.help,
-                                tier: presentation.subscriptionTierLabel,
-                                switching: data.switchingAntigravityID == profile.id
-                            )
-                            overviewAccount(identity, identifier: rowID, action: { model.select(.antigravity) }) {
-                                if state?.lastError == .providerRestricted {
-                                    Text("自动请求已暂停").font(.system(size: 11)).foregroundStyle(.orange)
-                                } else if let quota = usableAgySnapshot {
-                                    poolSummary(quota)
-                                } else {
-                                    Text(presentation.emptyListMessage).font(.system(size: 10.5)).foregroundStyle(.secondary)
-                                }
-                            }
+                            overviewCurrentAntigravityRow(profile: profile, currentBadge: true, state: state,
+                                                          presentation: presentation, fallbackText: presentation.emptyListMessage)
                         } else {
                             let cached = profile.lastQuotaSnapshot.flatMap { $0.hasQuotaReading ? $0 : nil }
                             let identity = PopoverAccountIdentity(
-                                title: profile.effectiveTitle,
-                                email: data.antigravityEmail(for: profile),
-                                current: false,
-                                google: true,
+                                title: profile.effectiveTitle, email: data.antigravityEmail(for: profile), current: false, google: true,
                                 issue: cached.map { "上次刷新 · \(QuotaDisplayTime.compactTimestamp($0.fetchedAt))" } ?? "暂无历史额度",
-                                tier: nil,
+                                tier: AntigravityQuotaPresentation.formattedTierLabel(profile.lastQuotaSnapshot?.subscriptionTier),
                                 switching: data.switchingAntigravityID == profile.id
                             )
-                            let switchAction: (() -> Void)? = data.canSwitchAntigravity && !profile.isCurrent
-                                ? { model.onAction(.selectAntigravityAccount(profile.id)) }
-                                : nil
-                            overviewAccount(identity, identifier: rowID, action: switchAction) {
+                            let switchAction: (() -> Void)? = data.canSwitchAntigravity && !profile.isCurrentLogin(in: state)
+                                ? { model.onAction(.selectAntigravityAccount(profile.id)) } : nil
+                            overviewAccount(identity, identifier: "overview-antigravity-account-\(profile.id)", action: switchAction) {
                                 if let cached {
                                     HStack(spacing: 4) {
                                         poolSummary(cached, readingTime: cached.fetchedAt).opacity(0.68)
@@ -621,6 +605,32 @@ struct PopoverAccountDetails: View {
         }
     }
 
+    private func overviewCurrentAntigravityRow(profile: AntigravityProfileSummary?, currentBadge: Bool,
+                                               state: AntigravityQuotaState?,
+                                               presentation: AntigravityQuotaPresentation,
+                                               fallbackText: String) -> some View {
+        let restricted = state?.lastError == .providerRestricted
+        let quota = state?.usableSnapshot
+        let issue: String? = restricted ? presentation.connectionStatus.help
+            : (quota != nil ? (state?.lastError == nil ? nil : presentation.connectionStatus.help)
+               : (currentBadge ? (state?.lastError == nil ? nil : presentation.connectionStatus.help) : presentation.emptyListMessage))
+        let identity = PopoverAccountIdentity(
+            title: profile?.effectiveTitle ?? "当前登录", email: data.antigravityEmail(for: profile), current: currentBadge, google: true,
+            issue: issue, tier: presentation.subscriptionTierLabel,
+            switching: currentBadge && profile.map { data.switchingAntigravityID == $0.id } ?? false
+        )
+        let rowID = profile.map { "overview-antigravity-account-\($0.id)" } ?? "overview-antigravity-account-cli"
+        return overviewAccount(identity, identifier: rowID, action: { model.select(.antigravity) }) {
+            if restricted {
+                Text("自动请求已暂停").font(.system(size: 11)).foregroundStyle(.orange)
+            } else if let quota {
+                poolSummary(quota)
+            } else {
+                Text(fallbackText).font(.system(size: currentBadge ? 10.5 : 11)).foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private func overviewSection<Rows: View>(_ tile: PopoverTile, @ViewBuilder rows: () -> Rows) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Button { model.select(tile) } label: {
@@ -628,7 +638,7 @@ struct PopoverAccountDetails: View {
                     PopoverBrandIcon(brand: tile.brand, size: 12)
                     Text(tile.title).font(.system(size: 12, weight: .semibold))
                     Spacer(minLength: 4)
-                    Text("5h / 周").font(.system(size: 10.5)).fixedSize()
+                    Text("剩余额度").font(.system(size: 10.5)).fixedSize()
                     Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
                         .frame(width: 8).accessibilityHidden(true)
                 }
@@ -647,14 +657,14 @@ struct PopoverAccountDetails: View {
     private func overviewAccount<Reading: View>(_ identity: PopoverAccountIdentity, identifier: String,
                                                 action: (() -> Void)?, @ViewBuilder reading: () -> Reading) -> some View {
         accountFace(current: identity.current, identifier: identifier, action: action) {
-            let quotas = reading().fixedSize()
+            let quotas = reading()
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 6) {
                     identity.frame(minWidth: 90, idealWidth: 90, alignment: .leading)
                     Spacer(minLength: 0)
-                    quotas
+                    quotas.fixedSize()
                 }
-                .frame(height: 20)
+                .frame(minHeight: 20)
                 VStack(alignment: .leading, spacing: 4) {
                     identity.frame(height: 20)
                     quotas.frame(maxWidth: .infinity, alignment: .trailing)
@@ -665,17 +675,6 @@ struct PopoverAccountDetails: View {
         .padding(.horizontal, -PopoverLayout.rowInset)
     }
 
-    private func quotaSummary(_ quota: PopoverQuotaPair) -> some View {
-        HStack(spacing: 3) {
-            summaryPercent(quota.fiveHour).frame(width: 38, alignment: .trailing)
-            Text("/").font(.system(size: 10)).foregroundStyle(.tertiary)
-                .fixedSize().accessibilityHidden(true)
-            summaryPercent(quota.weekly).frame(width: 38, alignment: .leading)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(quota.summary)
-    }
-
     private func summaryPercent(_ quota: PopoverQuotaReading) -> some View {
         let warning = quota.warning
         return Text(quota.percentText).monospacedDigit().lineLimit(1)
@@ -684,16 +683,31 @@ struct PopoverAccountDetails: View {
             .foregroundStyle(quota.colorScale.labelColor(in: colorScheme))
     }
 
+    @ViewBuilder
     private func poolSummary(_ snapshot: AntigravityQuotaSnapshot?, readingTime: Date? = nil) -> some View {
-        HStack(spacing: 12) {
-            ForEach(AntigravityPool.allCases, id: \.self) { pool in
-                let quota = PopoverQuotaPair(pool: pool, quota: snapshot, now: readingTime ?? now)
-                HStack(spacing: 4) {
-                    PopoverBrandIcon(brand: .pool(pool), size: 12, fallback: "diamond")
-                    quotaSummary(quota)
+        let groups = reportedGroups(snapshot, at: readingTime ?? now)
+        if groups.isEmpty {
+            Text("暂无模型额度").font(.system(size: 10.5)).foregroundStyle(.secondary)
+        } else if compactPools(groups) {
+            HStack(spacing: 8) {
+                ForEach(groups) { group in
+                    HStack(spacing: 3) {
+                        if let pool = group.pool { PopoverBrandIcon(brand: .pool(pool), size: 12, fallback: "diamond") }
+                        ForEach(group.quota.reportedPeriods, id: \.self) { period in
+                            Text(period == .weekly ? "周" : period.title).font(.system(size: 9)).foregroundStyle(.secondary)
+                            summaryPercent(group.quota[period])
+                        }
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(group.group.name) \(group.quota.reportedSummary)")
                 }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(pool.title) \(quota.summary)")
+            }
+        } else {
+            VStack(alignment: .trailing, spacing: 3) {
+                ForEach(groups) { group in
+                    Text("\(group.group.name) · \(group.quota.reportedSummary)")
+                        .font(.system(size: 10.5)).multilineTextAlignment(.trailing)
+                }
             }
         }
     }
@@ -801,142 +815,122 @@ private struct PopoverAccountIdentity: View {
     }
 }
 
-private struct PopoverCurrentBadge: View {
-    @Environment(\.popoverPalette) private var palette
+private struct PopoverPillBadge: View {
+    let text: String
+    let tint: Color
+    var backgroundOpacity: Double = 0.11
+    var horizontalPadding: CGFloat = 5
 
     var body: some View {
-        let accent = Color(nsColor: palette.accent)
-        Text("当前")
+        Text(text)
             .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(accent)
+            .monospacedDigit()
+            .foregroundStyle(tint)
             .lineLimit(1)
-            .padding(.horizontal, 4)
+            .padding(.horizontal, horizontalPadding)
             .padding(.vertical, 1)
-            .background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
+            .background(tint.opacity(backgroundOpacity), in: RoundedRectangle(cornerRadius: 4))
             .fixedSize()
+    }
+}
+
+private struct PopoverCurrentBadge: View {
+    @Environment(\.popoverPalette) private var palette
+    var body: some View {
+        PopoverPillBadge(text: "当前", tint: Color(nsColor: palette.accent), backgroundOpacity: 0.10, horizontalPadding: 4)
     }
 }
 
 private struct PopoverTagBadge: View {
     let text: String
     var helpText: String? = nil
-
-    init(_ text: String, help: String? = nil) {
-        self.text = text
-        self.helpText = help
-    }
-
-    var body: some View {
-        Text(text)
-            .font(.system(size: 10, weight: .medium))
-            .monospacedDigit()
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(Color.secondary.opacity(0.11), in: RoundedRectangle(cornerRadius: 4))
-            .fixedSize()
-            .help(helpText ?? text)
-    }
+    init(_ text: String, help: String? = nil) { self.text = text; self.helpText = help }
+    var body: some View { PopoverPillBadge(text: text, tint: .secondary).help(helpText ?? text) }
 }
 
-private struct PopoverCompactPoolQuota: View {
+private struct PopoverQuotaBarRow: View {
+    enum Layout {
+        case compact(AntigravityPool)
+        case inline(AntigravityPool?)
+
+        var isCompact: Bool { if case .compact = self { return true }; return false }
+        var pool: AntigravityPool? {
+            switch self {
+            case .compact(let p): return p
+            case .inline(let p): return p
+            }
+        }
+    }
+
     @Environment(\.colorScheme) private var colorScheme
-    let period: PopoverQuotaPeriod
+    let layout: Layout
+    let period: PopoverQuotaPeriod?
+    var customTitle: String? = nil
     let reading: PopoverQuotaReading
     let now: Date
-    let pool: AntigravityPool
     var pace: QuotaPaceForecast? = nil
 
     var body: some View {
-        let resetLines = reading.compactResetLines(for: period, now: now)
-        let resetLabel = reading.compactResetText(for: period, now: now)
-        let label = period == .fiveHour ? "5h" : "周"
-        let baseHelp = "\(pool.title) · \(period.rawValue)重置：\(reading.resetHelp)"
+        let isCompact = layout.isCompact
+        let pool = layout.pool
+        let title = period?.title ?? customTitle ?? ""
+        let label = isCompact && period == .weekly ? "周" : title
+        let baseHelp = isCompact && pool != nil
+            ? "\(pool!.title) · \(title)重置：\(reading.resetHelp)"
+            : "\(title)重置：\(reading.resetHelp)"
         let fullHelp = pace.map { baseHelp + "\n" + $0.detailHelp(now: now) } ?? baseHelp
         let paceA11y = pace.map { "，\($0.compactSummary(now: now))" } ?? ""
-        HStack(spacing: 4) {
+        let resetTint: Color = pace?.status == .projectedDepletion ? Color(nsColor: PopoverStatusColor.caution) : .secondary
+        let a11yValue: String = {
+            if isCompact {
+                let text = reading.compactResetText(for: period, now: now)
+                return reading.percentText + (text == "–" ? "，重置时间待确认" : "，\(text)") + paceA11y
+            }
+            let reset = reading.resetText(for: period, now: now)
+            return reading.percentText + (reset.isEmpty ? (pool == nil ? "" : "，重置时间待确认") : "，\(reset)") + paceA11y
+        }()
+
+        HStack(spacing: isCompact ? 4 : 7) {
             Text(label)
-                .font(.system(size: 10.5))
+                .font(.system(size: isCompact ? 10.5 : 11))
                 .foregroundStyle(Color(nsColor: .labelColor))
                 .lineLimit(1)
-                .frame(width: 16, alignment: .leading)
+                .frame(width: customTitle != nil ? nil : (isCompact && period != .thirtyDay ? 16 : 32), alignment: .leading)
             PopoverMeter(reading: reading)
                 .frame(minWidth: 0, maxWidth: .infinity)
                 .frame(height: 6)
             Text(reading.percentText)
-                .font(.system(size: 10.5, weight: .semibold))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .monospacedDigit()
+                .font(.system(size: isCompact ? 10.5 : 11, weight: .semibold))
+                .lineLimit(1).fixedSize(horizontal: true, vertical: false).monospacedDigit()
                 .foregroundStyle(reading.colorScale.labelColor(in: colorScheme))
-                .frame(width: 30, alignment: .trailing)
-            let resetTint: Color = pace?.status == .projectedDepletion
-                ? Color(nsColor: PopoverStatusColor.caution)
-                : .secondary
-            Group {
-                if let secondary = resetLines.secondary {
-                    VStack(alignment: .trailing, spacing: 0) {
-                        Text(resetLines.primary)
-                        Text(secondary)
-                    }
-                    .font(.system(size: 9))
-                    .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text(resetLines.primary)
-                        .font(.system(size: 9.5))
-                }
-            }
-            .monospacedDigit()
-            .foregroundStyle(resetTint)
-            .lineLimit(1)
-            .frame(width: 34, alignment: .trailing)
+                .frame(width: isCompact ? 30 : 35, alignment: .trailing)
+            resetColumn(isCompact: isCompact, pool: pool, tint: resetTint)
         }
-        .frame(minHeight: period == .weekly ? 22 : 20)
+        .frame(minHeight: isCompact && period == .weekly ? 22 : 20)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(pool.title) \(period.rawValue)剩余额度")
-        .accessibilityValue(reading.percentText + (resetLabel == "–" ? "，重置时间待确认" : "，\(resetLabel)") + paceA11y)
+        .accessibilityLabel([pool?.title, "\(title)剩余额度"].compactMap { $0 }.joined(separator: " "))
+        .accessibilityValue(a11yValue)
         .help(fullHelp)
     }
-}
 
-private struct PopoverInlineQuota: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let period: PopoverQuotaPeriod
-    let reading: PopoverQuotaReading
-    let now: Date
-    var pool: AntigravityPool? = nil
-    var pace: QuotaPaceForecast? = nil
-
-    var body: some View {
-        let reset = reading.resetText(for: period, now: now)
-        let resetLabel = reset.isEmpty && pool != nil ? "–" : reset
-        let label = period.rawValue
-        let baseHelp = "\(period.rawValue)重置：\(reading.resetHelp)"
-        let fullHelp = pace.map { baseHelp + "\n" + $0.detailHelp(now: now) } ?? baseHelp
-        let paceA11y = pace.map { "，\($0.compactSummary(now: now))" } ?? ""
-        HStack(spacing: 7) {
-            Text(label).font(.system(size: 11))
-                .foregroundStyle(Color(nsColor: .labelColor))
-                .lineLimit(1)
-                .frame(width: 26, alignment: .leading)
-            PopoverMeter(reading: reading).frame(minWidth: 0, maxWidth: .infinity)
-                .frame(height: 6)
-            Text(reading.percentText).font(.system(size: 11, weight: .semibold))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .monospacedDigit()
-                .foregroundStyle(reading.colorScale.labelColor(in: colorScheme)).frame(width: 35, alignment: .trailing)
-            let resetTint: Color = pace?.status == .projectedDepletion
-                ? Color(nsColor: PopoverStatusColor.caution)
-                : .secondary
-            Text(resetLabel).font(.system(size: 10.5)).monospacedDigit().foregroundStyle(resetTint)
+    @ViewBuilder
+    private func resetColumn(isCompact: Bool, pool: AntigravityPool?, tint: Color) -> some View {
+        if isCompact {
+            let lines = reading.compactResetLines(for: period, now: now)
+            Group {
+                if let secondary = lines.secondary {
+                    VStack(alignment: .trailing, spacing: 0) { Text(lines.primary); Text(secondary) }
+                        .font(.system(size: 9)).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(lines.primary).font(.system(size: 9.5))
+                }
+            }
+            .monospacedDigit().foregroundStyle(tint).lineLimit(1).frame(width: 34, alignment: .trailing)
+        } else {
+            let reset = reading.resetText(for: period, now: now)
+            Text(reset.isEmpty && pool != nil ? "–" : reset)
+                .font(.system(size: 10.5)).monospacedDigit().foregroundStyle(tint)
                 .lineLimit(1).frame(width: 78, alignment: .trailing)
         }
-        .frame(minHeight: 20)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel([pool?.title, "\(period.rawValue)剩余额度"].compactMap { $0 }.joined(separator: " "))
-        .accessibilityValue(reading.percentText + (reset.isEmpty ? (pool == nil ? "" : "，重置时间待确认") : "，\(reset)") + paceA11y)
-        .help(fullHelp)
     }
 }

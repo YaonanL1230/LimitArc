@@ -51,6 +51,14 @@ struct AntigravityProfileRegistry: Codable, Equatable, Sendable {
     var activeProfileID: String?
     var activeLoginRevision: String?
     var profiles: [AntigravityProfile] = []
+
+    var activeProfile: AntigravityProfile? {
+        activeProfileID.flatMap { id in profiles.first { $0.id == id } }
+    }
+
+    var summaries: [AntigravityProfileSummary] {
+        profiles.map { $0.summary(isCurrent: $0.id == activeProfileID) }
+    }
 }
 
 extension AntigravityRequestGuard {
@@ -88,8 +96,7 @@ extension AntigravityRequestGuard {
                 throw AntigravityQuotaError.protectionUnavailable
             }
             let profile = Self(directory: directory, accountID: id)
-            let cache = root.appendingPathComponent(".local/antigravity-quota")
-                .appendingPathComponent(antigravityHexFilename(for: id))
+            let cache = antigravityQuotaCacheURL(root: root, accountID: id)
             let reading = AntigravityQuotaCache(url: cache).load() ?? active.lastQuotaSnapshot
             let revision = keychain.quotaLoginRevision()
             var verified = revision != nil && (revision == registry.activeLoginRevision ||
@@ -118,6 +125,7 @@ extension AntigravityRequestGuard {
 
 enum AntigravityAccountStoreError: LocalizedError, Equatable, Sendable {
     case invalidCredential(String)
+    case ambiguousIdentity
     case keychainReadFailed(String)
     case keychainWriteFailed(String)
     case verificationFailed
@@ -136,6 +144,7 @@ enum AntigravityAccountStoreError: LocalizedError, Equatable, Sendable {
         case .registryReadFailed: return "无法读取 Antigravity 账号列表。请检查 profiles.json 的权限和内容，或从备份恢复。"
         case .rollbackFailed(let detail): return "未能完全恢复切换前的状态，请核对当前登录与本地备份。\n\(detail)"
         case .invalidCredential(let detail): return detail
+        case .ambiguousIdentity: return "无法唯一确认当前登录对应的账号。请先在官方客户端核对登录，再重新收录。"
         case .keychainReadFailed(let detail): return "无法读取 Antigravity 钥匙串凭据：\(detail)"
         case .keychainWriteFailed(let detail): return "无法写入 Antigravity 钥匙串凭据：\(detail)"
         case .verificationFailed: return "钥匙串写入校验失败，未确认切换结果。"
@@ -250,6 +259,10 @@ enum AntigravityLocalIdentity {
         return try unwrapValidated(trimmed, byteCount: data.count, allowHexRecursion: true)
     }
 
+    private static func isJSONObject(_ data: Data) -> Bool {
+        (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) != nil
+    }
+
     private static func unwrapValidated(_ trimmed: String, byteCount: Int, allowHexRecursion: Bool) throws -> UnwrappedCredential {
         let lowerPrefix = trimmed.lowercased()
         if lowerPrefix.hasPrefix("security:") || lowerPrefix.hasPrefix("security>") {
@@ -261,8 +274,7 @@ enum AntigravityLocalIdentity {
             guard let decoded = decodeBase64Tolerant(suffix), !decoded.isEmpty else {
                 throw AntigravityAccountStoreError.invalidCredential("钥匙串凭据的 go-keyring Base64 编码无效。")
             }
-            if (try? JSONSerialization.jsonObject(with: decoded) as? [String: Any]) != nil,
-               let jsonString = String(data: decoded, encoding: .utf8) {
+            if isJSONObject(decoded), let jsonString = String(data: decoded, encoding: .utf8) {
                 return UnwrappedCredential(format: .goKeyringBase64JSON, jsonString: jsonString, rawBytes: decoded)
             }
             if decoded.count >= 8 {
@@ -276,23 +288,21 @@ enum AntigravityLocalIdentity {
             guard let decoded = decodeHexData(suffix), decoded.count >= 8 else {
                 throw AntigravityAccountStoreError.invalidCredential("凭据格式或长度无效。")
             }
-            if (try? JSONSerialization.jsonObject(with: decoded) as? [String: Any]) != nil,
-               let jsonString = String(data: decoded, encoding: .utf8) {
+            if isJSONObject(decoded), let jsonString = String(data: decoded, encoding: .utf8) {
                 return UnwrappedCredential(format: .json, jsonString: jsonString, rawBytes: decoded)
             }
             return UnwrappedCredential(format: .opaqueBinary, jsonString: nil, rawBytes: decoded)
         }
 
         let trimmedData = Data(trimmed.utf8)
-        if (try? JSONSerialization.jsonObject(with: trimmedData) as? [String: Any]) != nil {
+        if isJSONObject(trimmedData) {
             return UnwrappedCredential(format: .json, jsonString: trimmed, rawBytes: trimmedData)
         }
 
         if allowHexRecursion, trimmed.count >= 4, let hexDecoded = decodeHexData(trimmed),
            let utf8 = String(data: hexDecoded, encoding: .utf8) {
             let inner = utf8.trimmingCharacters(in: .whitespacesAndNewlines)
-            if inner.hasPrefix(goKeyringBase64Prefix) ||
-               (try? JSONSerialization.jsonObject(with: Data(inner.utf8)) as? [String: Any]) != nil {
+            if inner.hasPrefix(goKeyringBase64Prefix) || isJSONObject(Data(inner.utf8)) {
                 return try unwrapValidated(inner, byteCount: byteCount, allowHexRecursion: false)
             }
         }
@@ -302,8 +312,7 @@ enum AntigravityLocalIdentity {
                 || scalar == "+" || scalar == "/" || scalar == "=" || scalar == "-" || scalar == "_"
         }
         if isPlainBase64Chars, let decoded = decodeBase64Tolerant(trimmed) {
-            if (try? JSONSerialization.jsonObject(with: decoded) as? [String: Any]) != nil,
-               let jsonString = String(data: decoded, encoding: .utf8) {
+            if isJSONObject(decoded), let jsonString = String(data: decoded, encoding: .utf8) {
                 return UnwrappedCredential(format: .base64JSON, jsonString: jsonString, rawBytes: decoded)
             }
             if trimmed.count >= 32, decoded.count >= 24 {
@@ -442,15 +451,7 @@ enum AntigravityLocalIdentity {
 
     static func decodeJWTPayload(_ jwt: String) -> [String: Any]? {
         let parts = jwt.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count >= 2 else { return nil }
-        var base64 = String(parts[1])
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let remainder = base64.count % 4
-        if remainder > 0 {
-            base64 += String(repeating: "=", count: 4 - remainder)
-        }
-        guard let data = Data(base64Encoded: base64) else { return nil }
+        guard parts.count >= 2, let data = decodeBase64Tolerant(String(parts[1])) else { return nil }
         return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
 
@@ -652,32 +653,21 @@ struct SecurityCLIKeychainBridge: AntigravityKeychainAccessing {
     }
 
     private func runDirect(arguments: [String]) throws -> (exitCode: Int32, stdout: Data, stderr: Data) {
-        let process = Process()
-        process.executableURL = executableURL
-        process.arguments = arguments
-        let stdout = Pipe()
-        let stderr = Pipe()
-        process.standardOutput = stdout
-        process.standardError = stderr
-        do {
-            try process.run()
-        } catch {
-            throw AntigravityAccountStoreError.keychainReadFailed(error.localizedDescription)
-        }
-        let outData = stdout.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderr.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return (process.terminationStatus, outData, errData)
+        try runSecurity(arguments: arguments, stdinCommand: nil)
     }
 
     private func runInteractive(command: String) throws -> (exitCode: Int32, stdout: Data, stderr: Data) {
+        try runSecurity(arguments: ["-i"], stdinCommand: command)
+    }
+
+    private func runSecurity(arguments: [String], stdinCommand: String?) throws -> (exitCode: Int32, stdout: Data, stderr: Data) {
         let process = Process()
         process.executableURL = executableURL
-        process.arguments = ["-i"]
-        let stdin = Pipe()
+        process.arguments = arguments
+        let stdin = stdinCommand.map { _ in Pipe() }
         let stdout = Pipe()
         let stderr = Pipe()
-        process.standardInput = stdin
+        if let stdin { process.standardInput = stdin }
         process.standardOutput = stdout
         process.standardError = stderr
         do {
@@ -685,10 +675,10 @@ struct SecurityCLIKeychainBridge: AntigravityKeychainAccessing {
         } catch {
             throw AntigravityAccountStoreError.keychainReadFailed(error.localizedDescription)
         }
-        if let data = command.data(using: .utf8) {
+        if let stdin, let data = stdinCommand?.data(using: .utf8) {
             try? stdin.fileHandleForWriting.write(contentsOf: data)
+            try? stdin.fileHandleForWriting.close()
         }
-        try? stdin.fileHandleForWriting.close()
         let outData = stdout.fileHandleForReading.readDataToEndOfFile()
         let errData = stderr.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
@@ -870,7 +860,7 @@ final class AntigravityAccountStore: @unchecked Sendable {
         let identity = AntigravityLocalIdentity.extract(from: blob, allowAppStorageFallback: false)
         return lock.withLock {
             guard let registry = try? unlockedLoadRegistry(), registry.activeProfileID == profileID,
-                  let index = matchIndex(for: identity, in: registry.profiles),
+                  let index = try? matchIndex(for: identity, in: registry.profiles),
                   registry.profiles[index].id == profileID else { return false }
             return keychain.quotaLoginRevision() == revision
         }
@@ -943,6 +933,13 @@ final class AntigravityAccountStore: @unchecked Sendable {
                                 accountID: accountID)
     }
 
+    private func readStableLogin() throws -> (String?, String?) {
+        let revision = keychain.quotaLoginRevision()
+        let blob = try keychain.readCredential()
+        guard revision == keychain.quotaLoginRevision() else { throw AntigravityAccountStoreError.sessionBusy }
+        return (blob, revision)
+    }
+
     func syncCurrentFromKeychain(
         enrollIfMissing: Bool,
         currentQuota: AntigravityQuotaSnapshot? = nil,
@@ -950,33 +947,22 @@ final class AntigravityAccountStore: @unchecked Sendable {
     ) throws -> (registry: AntigravityProfileRegistry, foundCredential: Bool, enrolledNew: Bool, switchedExternally: Bool) {
         try withActiveSession {
             var reg = try unlockedLoadRegistry()
-            let revisionBefore = keychain.quotaLoginRevision()
-            let blob = try keychain.readCredential()
-            let revision = revisionBefore == keychain.quotaLoginRevision() ? revisionBefore : nil
+            let (blob, revision) = try readStableLogin()
             guard let blob else {
                 return (reg, false, false, false)
             }
             _ = try AntigravityLocalIdentity.validateCredentialBlob(blob)
-            let allowFallback = reg.profiles.isEmpty
-            let extracted = AntigravityLocalIdentity.extract(
-                from: blob,
-                appStorageURLs: appStorageURLs,
-                allowAppStorageFallback: allowFallback
-            )
+            let extracted = AntigravityLocalIdentity.extract(from: blob, allowAppStorageFallback: false)
 
             let previousActive = reg.activeProfileID
-            if let idx = matchIndex(for: extracted, in: reg.profiles) {
+            if let idx = try matchIndex(for: extracted, in: reg.profiles) {
                 reg.profiles[idx].credentialBlob = blob
-                if reg.profiles[idx].email == nil, let email = extracted.email {
+                if let email = extracted.email {
                     reg.profiles[idx].email = email
                 }
                 let switched = previousActive != nil && previousActive != reg.profiles[idx].id
                 let allowUnscoped = previousActive == reg.profiles[idx].id || (previousActive == nil && reg.profiles.count == 1)
-                if let currentQuota,
-                   Self.matchesLiveQuota(currentQuota, profileID: reg.profiles[idx].id, revision: revision, allowUnscoped: allowUnscoped),
-                   Self.shouldUpdateSnapshot(existing: reg.profiles[idx].lastQuotaSnapshot, with: currentQuota) {
-                    reg.profiles[idx].lastQuotaSnapshot = rebindSnapshot(currentQuota, to: reg.profiles[idx].id)
-                }
+                updateProfileQuotaIfMatching(&reg.profiles[idx], currentQuota: currentQuota, revision: revision, allowUnscoped: allowUnscoped)
                 let previousActivation = reg.activeProfileID == reg.profiles[idx].id ? reg.profiles[idx].lastActiveAt : nil
                 reg.profiles[idx].lastActiveAt = now
                 reg.activeProfileID = reg.profiles[idx].id
@@ -1001,7 +987,7 @@ final class AntigravityAccountStore: @unchecked Sendable {
             }
             let profile = AntigravityProfile(
                 id: extracted.id,
-                email: extracted.email,
+                email: extracted.email ?? (isInitialBootstrap ? AntigravityLocalIdentity.readLastLoginUsername(from: appStorageURLs) : nil),
                 displayName: nil,
                 credentialBlob: blob,
                 lastQuotaSnapshot: initialSnapshot,
@@ -1025,13 +1011,10 @@ final class AntigravityAccountStore: @unchecked Sendable {
     ) throws -> (registry: AntigravityProfileRegistry, target: AntigravityProfile, cleanedCaches: [String]) {
         try withActiveSession {
             var reg = try unlockedLoadRegistry()
-            let revisionBefore = keychain.quotaLoginRevision()
-            let liveBlob = try keychain.readCredential()
-            let revision = revisionBefore == keychain.quotaLoginRevision() ? revisionBefore : nil
+            let (liveBlob, revision) = try readStableLogin()
             guard let targetIdx = reg.profiles.firstIndex(where: { $0.id == targetID }) else {
                 throw AntigravityAccountStoreError.profileNotFound
             }
-            let target = reg.profiles[targetIdx]
             let previousActiveID = reg.activeProfileID
             var outgoingProfile: AntigravityProfile?
 
@@ -1041,15 +1024,12 @@ final class AntigravityAccountStore: @unchecked Sendable {
                     appStorageURLs: appStorageURLs,
                     allowAppStorageFallback: false
                 )
-                if let outgoingIdx = matchIndex(for: extracted, in: reg.profiles) {
+                if let outgoingIdx = try matchIndex(for: extracted, in: reg.profiles) {
                     outgoingProfile = reg.profiles[outgoingIdx]
                     reg.profiles[outgoingIdx].credentialBlob = liveBlob
-                    let outgoingID = reg.profiles[outgoingIdx].id
-                    if let currentQuota,
-                       Self.matchesLiveQuota(currentQuota, profileID: outgoingID, revision: revision, allowUnscoped: reg.activeProfileID == outgoingID),
-                       Self.shouldUpdateSnapshot(existing: reg.profiles[outgoingIdx].lastQuotaSnapshot, with: currentQuota) {
-                        reg.profiles[outgoingIdx].lastQuotaSnapshot = rebindSnapshot(currentQuota, to: outgoingID)
-                    }
+                    if let email = extracted.email { reg.profiles[outgoingIdx].email = email }
+                    updateProfileQuotaIfMatching(&reg.profiles[outgoingIdx], currentQuota: currentQuota,
+                                                 revision: revision, allowUnscoped: reg.activeProfileID == reg.profiles[outgoingIdx].id)
                     reg.profiles[outgoingIdx].lastActiveAt = now
                 } else {
                     let stamp = ISO8601DateFormatter().string(from: now).replacingOccurrences(of: ":", with: "-")
@@ -1058,18 +1038,32 @@ final class AntigravityAccountStore: @unchecked Sendable {
                 }
             }
 
+            // The CLI may have switched to this target and renewed its login outside LimitArc.
+            // Adopt that credential without rewriting the Keychain or invalidating its caches.
+            let target = reg.profiles[targetIdx]
+            if let outgoingProfile, outgoingProfile.id == targetID {
+                guard keychain.quotaLoginRevision() == revision else { throw AntigravityAccountStoreError.sessionBusy }
+                reg.activeProfileID = targetID
+                reg.activeLoginRevision = revision
+                let since = previousActiveID == targetID ? outgoingProfile.lastActiveAt : nil
+                try guardForAccount(AntigravityQuotaSnapshot.currentAccountID).transferringProtection(
+                    to: guardForAccount(targetID), since: since
+                ) { try unlockedSaveRegistry(reg) }
+                return (reg, target, [])
+            }
             return try AntigravitySwitchCleaner.withCleanedAuthCaches(
                 appSupportDirs: appSupportDirs, geminiDir: geminiDir, backupRoot: backupRoot, now: now
             ) { cleaned in
+                guard keychain.quotaLoginRevision() == revision else { throw AntigravityAccountStoreError.sessionBusy }
                 do {
                     try keychain.writeCredential(target.credentialBlob)
-                    let writtenRevision = keychain.quotaLoginRevision()
-                    guard try keychain.readCredential() == target.credentialBlob else {
+                    let (written, writtenRevision) = try readStableLogin()
+                    guard written == target.credentialBlob else {
                         throw AntigravityAccountStoreError.verificationFailed
                     }
                     reg.profiles[targetIdx].lastActiveAt = now
                     reg.activeProfileID = target.id
-                    reg.activeLoginRevision = writtenRevision == keychain.quotaLoginRevision() ? writtenRevision : nil
+                    reg.activeLoginRevision = writtenRevision
                     if let outgoingProfile {
                         let since = outgoingProfile.id == previousActiveID ? outgoingProfile.lastActiveAt : nil
                         try guardForAccount(AntigravityQuotaSnapshot.currentAccountID).transferringProtection(
@@ -1140,23 +1134,35 @@ final class AntigravityAccountStore: @unchecked Sendable {
         }
     }
 
-    private func matchIndex(for extracted: AntigravityLocalIdentity.Extracted, in profiles: [AntigravityProfile]) -> Int? {
-        if let idx = profiles.firstIndex(where: { $0.id == extracted.id }) { return idx }
-        if let email = extracted.email?.lowercased(),
-           let idx = profiles.firstIndex(where: { $0.email?.lowercased() == email }) {
-            return idx
+    private func matchIndex(for extracted: AntigravityLocalIdentity.Extracted, in profiles: [AntigravityProfile]) throws -> Int? {
+        if let exact = profiles.firstIndex(where: { $0.credentialFingerprint == extracted.fingerprint }) { return exact }
+        // A stored display email can originate from a different Desktop login, including in
+        // legacy registries. Only credential-derived identities participate in matching.
+        var tokenMatches: [Int] = []
+        var emailMatches: [Int] = []
+        for index in profiles.indices {
+            let profile = profiles[index]
+            let saved = AntigravityLocalIdentity.extract(from: profile.credentialBlob, allowAppStorageFallback: false)
+            if let sub = extracted.sub, let savedSub = saved.sub {
+                if sub == savedSub { return index }
+                continue
+            }
+            // A refresh can temporarily omit the ID token. The original subject
+            // digest remains part of the profile ID even if the next token rotates.
+            if extracted.sub != nil, profile.id == extracted.id { return index }
+            if let token = extracted.refreshTokenHash, token == saved.refreshTokenHash {
+                tokenMatches.append(index)
+            } else if let email = extracted.email, saved.email?.lowercased() == email.lowercased() {
+                emailMatches.append(index)
+            }
         }
-        if let rtHash = extracted.refreshTokenHash,
-           let idx = profiles.firstIndex(where: {
-               AntigravityLocalIdentity.extract(
-                   from: $0.credentialBlob,
-                   appStorageURLs: [],
-                   allowAppStorageFallback: false
-               ).refreshTokenHash == rtHash
-           }) {
-            return idx
+        let candidates = tokenMatches.isEmpty ? emailMatches : tokenMatches
+        guard candidates.count <= 1 else { throw AntigravityAccountStoreError.ambiguousIdentity }
+        if let index = candidates.first { return index }
+        guard !profiles.contains(where: { $0.id == extracted.id }) else {
+            throw AntigravityAccountStoreError.ambiguousIdentity
         }
-        return profiles.firstIndex(where: { $0.credentialFingerprint == extracted.fingerprint })
+        return nil
     }
 
     private func rebindSnapshot(_ snapshot: AntigravityQuotaSnapshot, to profileID: String) -> AntigravityQuotaSnapshot {
@@ -1165,6 +1171,16 @@ final class AntigravityAccountStore: @unchecked Sendable {
         copy.profileID = profileID
         copy.loginRevision = nil
         return copy
+    }
+
+    private func updateProfileQuotaIfMatching(_ profile: inout AntigravityProfile,
+                                              currentQuota: AntigravityQuotaSnapshot?,
+                                              revision: String?, allowUnscoped: Bool) {
+        if let currentQuota,
+           Self.matchesLiveQuota(currentQuota, profileID: profile.id, revision: revision, allowUnscoped: allowUnscoped),
+           Self.shouldUpdateSnapshot(existing: profile.lastQuotaSnapshot, with: currentQuota) {
+            profile.lastQuotaSnapshot = rebindSnapshot(currentQuota, to: profile.id)
+        }
     }
 
     private static func matchesLiveQuota(_ snapshot: AntigravityQuotaSnapshot, profileID: String,

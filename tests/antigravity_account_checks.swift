@@ -8,6 +8,7 @@ private final class MockKeychain: AntigravityKeychainAccessing, @unchecked Senda
     var readCount = 0
     var writeCount = 0
     var revision: String?
+    var revisionOnNextRead: String?
 
     func quotaLoginRevision() -> String? { lock.withLock { revision } }
 
@@ -18,6 +19,10 @@ private final class MockKeychain: AntigravityKeychainAccessing, @unchecked Senda
     func readCredential() throws -> String? {
         lock.withLock {
             readCount += 1
+            if let revisionOnNextRead {
+                revision = revisionOnNextRead
+                self.revisionOnNextRead = nil
+            }
             return stored
         }
     }
@@ -144,6 +149,40 @@ struct AntigravityAccountChecks {
         assert(idTier2.email == "fallback@example.invalid")
         let idNoFallback = AntigravityLocalIdentity.extract(from: makeBlob(token: "rt-only-2"), appStorageURLs: [appStorageURL], allowAppStorageFallback: false)
         assert(idNoFallback.email == nil && idNoFallback.id != idTier2.id)
+
+        // The Desktop hint can belong to another login. It must never merge credentials.
+        let hintKC = MockKeychain(stored: blobNoEmail)
+        let hintStore = AntigravityAccountStore(rootURL: temp.appendingPathComponent("hint-test"), keychain: hintKC,
+                                                appStorageURLs: [appStorageURL], appSupportDirs: [], geminiDir: temp)
+        let hinted = try hintStore.syncCurrentFromKeychain(enrollIfMissing: true)
+        assert(hinted.registry.activeProfile?.email == "fallback@example.invalid")
+        let sharedEmail = "fallback@example.invalid"
+        hintKC.stored = makeBlob(token: "rt-second", idToken: makeJWT(sub: "second", email: sharedEmail))
+        let second = try hintStore.syncCurrentFromKeychain(enrollIfMissing: true)
+        assert(second.enrolledNew && second.registry.profiles.count == 2)
+        assert(second.registry.profiles[0].credentialBlob == blobNoEmail)
+        // A reassigned email cannot override a distinct subject, even if the display emails match.
+        hintKC.stored = makeBlob(token: "rt-third", idToken: makeJWT(sub: "third", email: sharedEmail))
+        let third = try hintStore.syncCurrentFromKeychain(enrollIfMissing: true)
+        assert(third.enrolledNew && third.registry.profiles.count == 3)
+        hintKC.stored = makeBlob(token: "rt-unknown", email: sharedEmail)
+        do {
+            _ = try hintStore.syncCurrentFromKeychain(enrollIfMissing: true)
+            assertionFailure("An ambiguous email must not replace any login")
+        } catch AntigravityAccountStoreError.ambiguousIdentity {}
+        assert((try! hintStore.loadRegistry()).profiles.map(\.credentialBlob) == third.registry.profiles.map(\.credentialBlob))
+        hintKC.stored = makeBlob(token: "rt-only-1", email: sharedEmail)
+        let byToken = try hintStore.syncCurrentFromKeychain(enrollIfMissing: true)
+        assert(byToken.registry.activeProfileID == hinted.registry.activeProfileID)
+
+        // Renewals can omit the identity token before the next full sign-in rotates the refresh token.
+        hintKC.stored = makeBlob(token: "rt-second")
+        let withoutSubject = try hintStore.syncCurrentFromKeychain(enrollIfMissing: true)
+        assert(withoutSubject.registry.activeProfileID == second.registry.activeProfileID)
+        hintKC.stored = makeBlob(token: "rt-rotated", idToken: makeJWT(sub: "second", email: "new@example.invalid"))
+        let restoredSubject = try hintStore.syncCurrentFromKeychain(enrollIfMissing: true)
+        assert(!restoredSubject.enrolledNew && restoredSubject.registry.activeProfileID == second.registry.activeProfileID)
+        assert(restoredSubject.registry.activeProfile?.email == "new@example.invalid")
 
         let pbOpaqueNoEmail = AntigravityLocalIdentity.goKeyringBase64Prefix + Data([0x08, 0x01, 0x12, 0x04, 0xde, 0xad, 0xbe, 0xef, 0x18, 0xff]).base64EncodedString()
         let idProtoFallback = AntigravityLocalIdentity.extract(from: pbOpaqueNoEmail, appStorageURLs: [appStorageURL], allowAppStorageFallback: true)
@@ -557,10 +596,24 @@ struct AntigravityAccountChecks {
         assert(extToA.switchedExternally)
         assert(extToA.registry.profiles[0].lastQuotaSnapshot?.groups[0].buckets[0].remainingFraction == 0.82)
 
-        // switchToProfile when live Keychain already equals target must NOT stamp A's quota onto B
-        isoKC.stored = isoB
+        // An external B login already renewed its token. Keep it without writing the saved
+        // credentials back to Keychain, clearing caches, or stamping A's quota onto B.
+        let renewedB = makeBlob(token: "new-rt-b", idToken: makeJWT(sub: "sub-iso-b", email: "iso-b@example.invalid"))
+        isoKC.stored = renewedB
+        isoKC.revision = "external-b"
+        let writesBeforeRelink = isoKC.writeCount
         let switchedWithExternalKC = try isoStore.switchToProfile(id: isoIDB, currentQuota: snapUnscopedA)
+        assert(isoKC.writeCount == writesBeforeRelink && isoKC.stored == renewedB)
+        assert(switchedWithExternalKC.registry.activeLoginRevision == "external-b")
+        assert(switchedWithExternalKC.cleanedCaches.isEmpty && switchedWithExternalKC.target.credentialBlob == renewedB)
+        assert((try! isoStore.loadRegistry()).activeProfile?.credentialBlob == renewedB)
         assert(switchedWithExternalKC.registry.profiles[1].lastQuotaSnapshot?.groups[0].buckets[0].remainingFraction == 0.35)
+        isoKC.revisionOnNextRead = "external-change"
+        do {
+            _ = try isoStore.switchToProfile(id: isoIDA)
+            assertionFailure("An external change during credential read must abort the switch")
+        } catch AntigravityAccountStoreError.sessionBusy {}
+        assert(isoKC.writeCount == writesBeforeRelink && (try! isoStore.loadRegistry()).activeProfileID == isoIDB)
 
         // syncCurrentFromKeychain remains stable on access-token refresh and detects external account switch
         let beforeRefresh = try isoStore.syncCurrentFromKeychain(enrollIfMissing: false)

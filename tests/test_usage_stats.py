@@ -1,15 +1,85 @@
 import datetime as dt
+import json
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / 'src'))
 import usage_stats
 
 
 class UsageStatsTests(unittest.TestCase):
+    def test_deleted_rows_are_removed_even_with_an_unchanged_high_water_mark(self):
+        now = 1_800_000_000
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'logs.sqlite'
+            with sqlite3.connect(db) as writer:
+                writer.execute('PRAGMA journal_mode=WAL')
+                writer.execute('CREATE TABLE logs (ts INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT)')
+                insert = "INSERT INTO logs VALUES (?, NULL, 'usage', ?)"
+                writer.executemany(insert, [(now - 1, 'input_tokens=1200'), (now, 'output_tokens=300')])
+                writer.commit()
+
+                def total():
+                    return usage_stats.summarize(database=db, now=now)['totals']['totalTokens']
+
+                self.assertEqual(total(), 1500)
+                writer.execute('DELETE FROM logs WHERE rowid = 1')
+                writer.commit()
+                self.assertEqual(total(), 300)
+                writer.execute(insert, (now, 'input_tokens=10'))
+                writer.commit()
+                self.assertEqual(total(), 310)
+                writer.execute('DELETE FROM logs WHERE rowid = 2')
+                writer.execute(insert, (now, 'output_tokens=99'))
+                writer.commit()
+                self.assertEqual(total(), 109)
+                writer.execute("UPDATE logs SET feedback_log_body='output_tokens=42' WHERE rowid=4")
+                writer.commit()
+                self.assertEqual(total(), 52)
+
+    def test_late_arrivals_merge_without_reparsing_old_rows(self):
+        now = 1_800_000_000
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'logs.sqlite'
+            with sqlite3.connect(db) as writer:
+                writer.execute('CREATE TABLE logs (ts INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT)')
+                insert = "INSERT INTO logs VALUES (?, NULL, 'usage', ?)"
+                writer.execute(insert, (now, 'total_tokens=4'))
+                writer.commit()
+                usage_stats.summarize(database=db, now=now)
+                writer.executemany(insert, [(now - 86400, 'total_tokens=3'), (now - 2 * 86400, 'total_tokens=2')])
+                writer.commit()
+                with patch.object(usage_stats, '_parse_row', wraps=usage_stats._parse_row) as parse:
+                    summary = usage_stats.summarize(days=3, database=db, now=now, tz=dt.timezone.utc)
+                    self.assertEqual(parse.call_count, 2)
+                self.assertEqual([row['totalTokens'] for row in summary['daily']], [2, 3, 4])
+
+    def test_disk_index_retains_ninety_days_and_prunes_without_new_writes(self):
+        now = 1_800_000_000
+        day = 86400
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'logs.sqlite'
+            cache = Path(tmp) / 'usage.json'
+            with sqlite3.connect(db) as writer:
+                writer.execute('CREATE TABLE logs (ts INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT)')
+                writer.executemany("INSERT INTO logs VALUES (?, NULL, 'usage', ?)", [
+                    (now - 92 * day, 'total_tokens=100'), (now - 89 * day, 'total_tokens=50'), (now, 'total_tokens=2'),
+                ])
+            with patch.object(usage_stats, 'default_database', return_value=db), \
+                    patch.object(usage_stats, '_disk_cache_path', return_value=cache):
+                self.assertEqual(usage_stats.summarize(days=7, now=now)['totals']['totalTokens'], 2)
+                self.assertEqual(len(json.loads(cache.read_text())['events']), 2)
+                usage_stats._INDEX_CACHE.clear()
+                with patch.object(usage_stats, '_parse_row', side_effect=AssertionError('Unexpected full rescan')):
+                    self.assertEqual(usage_stats.summarize(days=90, now=now)['totals']['totalTokens'], 52)
+                    self.assertEqual(usage_stats.summarize(days=90, now=now + 2 * day)['totals']['totalTokens'], 2)
+                self.assertEqual(len(json.loads(cache.read_text())['events']), 1)
+                self.assertEqual(usage_stats.summarize(days=90, now=now - day)['totals']['totalTokens'], 50)
+
     def test_token_breakdown_without_total_in_initial_and_incremental_scan(self):
         now = 1_800_000_000
         with tempfile.TemporaryDirectory() as tmp:

@@ -43,6 +43,11 @@ enum PopoverPalette: String, CaseIterable, Identifiable {
         }
     }
 
+    var swatches: (light: Color, dark: Color) {
+        let hex = self == .ocean ? (0x164B88 as UInt32, 0x9CC8FF as UInt32) : (0x39485D, 0xBCC9D8)
+        return (srgbColor(hex.0), srgbColor(hex.1))
+    }
+
     private static let oceanAccent = adaptiveColor(light: 0x164B88, dark: 0x9CC8FF)
     private static let graphiteAccent = adaptiveColor(light: 0x39485D, dark: 0xBCC9D8)
 }
@@ -63,6 +68,10 @@ enum PopoverStatusColor {
     static let caution = adaptiveColor(light: 0x784100, dark: 0xFFC17D)
     static let critical = adaptiveColor(light: 0x9B203C, dark: 0xFFA1AE)
     static let healthy = adaptiveColor(light: 0x185C3B, dark: 0x8CE1AA)
+}
+
+private func srgbColor(_ hex: UInt32) -> Color {
+    Color(red: Double((hex >> 16) & 255) / 255, green: Double((hex >> 8) & 255) / 255, blue: Double(hex & 255) / 255)
 }
 
 private func adaptiveColor(light: UInt32, dark: UInt32) -> NSColor {

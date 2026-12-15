@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Daily Codex and Antigravity requests with isolated accounts and durable results."""
 import argparse
-import copy
+import contextlib
 import datetime as dt
 import json
 import os
@@ -14,17 +14,16 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import uuid
-from zoneinfo import ZoneInfo
 import agy_wake
 import scheduling
 from app_identifiers import DAILY_LABEL as LABEL, daily_agent_path
 
 from runtime import (
-    Cancelled, FIXED_ZONE, Ledger, atomic_write, event_result, execute, file_stamp, locked,
-    network_ready, now_fixed, prune_run_dirs, rotate_log, signals, stamp,
+    BoundedCache, Cancelled, FIXED_ZONE, Ledger, atomic_write, event_result, execute, file_stamp,
+    locked, network_ready, now_fixed, open_sqlite_ro, prune_run_dirs, rotate_log, signals,
+    sleep_jitter, stamp,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -39,10 +38,9 @@ _BALANCED_DESCS = ('efficient', 'balanced')
 _HHMM_RE = re.compile(r'(?:[01]\d|2[0-3]):[0-5]\d')
 _ACCOUNT_NAME_RE = re.compile(r'[a-zA-Z0-9_-]{1,40}')
 _SLUG_SPLIT_RE = re.compile(r'[-_.\s]+')
-_CACHE_LOCK = threading.Lock()
-_CONFIG_CACHE = {}
-_MODELS_CACHE = {}
-_BINARY_CACHE = {}
+_CONFIG_CACHE = BoundedCache(8, copy_fn=lambda c: _clone_config(c))
+_MODELS_CACHE = BoundedCache(16, copy_fn=list)
+_BINARY_CACHE = BoundedCache(16)
 _ORIG_SYSTEM_ZONE_NAME = scheduling.system_zone_name
 
 
@@ -70,10 +68,9 @@ def config():
     if use_cache:
         _, _, tz_key = scheduling._localtime_state()
         cache_key = (str(root), file_stamp(defaults_path), file_stamp(local_path), tz_key)
-        with _CACHE_LOCK:
-            cached = _CONFIG_CACHE.get(cache_key)
+        cached = _CONFIG_CACHE.get(cache_key)
         if cached is not None:
-            return _clone_config(cached)
+            return cached
     value = json.loads(defaults_path.read_text())
     local = local_path
     extra = {}
@@ -159,10 +156,7 @@ def config():
             raise ValueError(f'Invalid codex_wake_reasoning_effort: {raw_wake_effort!r}')
         value['codex_wake_reasoning_effort'] = cleaned_effort or None
     if cache_key is not None:
-        with _CACHE_LOCK:
-            if len(_CONFIG_CACHE) >= 8:
-                _CONFIG_CACHE.clear()
-            _CONFIG_CACHE[cache_key] = _clone_config(value)
+        _CONFIG_CACHE.set(cache_key, value)
     return value
 
 
@@ -172,18 +166,13 @@ def binary(cfg):
         raise ValueError('codex_bin must be a string')
     path_env = os.environ.get('PATH', '')
     cache_key = (candidate, path_env)
-    with _CACHE_LOCK:
-        cached = _BINARY_CACHE.get(cache_key)
+    cached = _BINARY_CACHE.get(cache_key)
     if cached and os.access(cached, os.X_OK):
         return cached
     found = shutil.which(candidate, path=f'{Path.home()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:' + path_env)
     if not found:
         raise ValueError('Codex executable not found')
-    with _CACHE_LOCK:
-        if len(_BINARY_CACHE) >= 16:
-            _BINARY_CACHE.clear()
-        _BINARY_CACHE[cache_key] = found
-    return found
+    return _BINARY_CACHE.set(cache_key, found)
 
 
 def auth_environment(account):
@@ -222,14 +211,8 @@ JITTER_DEADLINE_RESERVE_SECONDS = 60.0
 
 
 def _sleep_jitter(bounds, deadline):
-    low, high = bounds
-    remaining = deadline - time.monotonic() - JITTER_DEADLINE_RESERVE_SECONDS
-    if remaining <= 0 or high <= 0:
-        return 0.0
-    delay = min(random.uniform(low, high), remaining)
-    if delay > 0:
-        time.sleep(delay)
-    return delay
+    return sleep_jitter(bounds, deadline, JITTER_DEADLINE_RESERVE_SECONDS,
+                        uniform_fn=random.uniform, sleep_fn=time.sleep, monotonic_fn=time.monotonic)
 
 
 def legacy_occurrence(slot):
@@ -251,9 +234,9 @@ def _slot_recorded(state, accounts, slot):
     if legacy is not None:
         candidates.append(legacy)
     try:
-        with sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=1.0) as db:
+        with open_sqlite_ro(path) as db:
+            placeholders = ','.join('?' for _ in candidates)
             for account in accounts:
-                placeholders = ','.join('?' for _ in candidates)
                 row = db.execute(
                     f"SELECT 1 FROM runs WHERE account=? AND occurrence IN ({placeholders}) AND status!='running' LIMIT 1",
                     (account['name'], *candidates),
@@ -265,9 +248,6 @@ def _slot_recorded(state, accounts, slot):
         return False
 
 
-_rotate_log = rotate_log
-
-
 def _stop_keeper(keeper):
     if not keeper:
         return
@@ -277,6 +257,23 @@ def _stop_keeper(keeper):
     except subprocess.TimeoutExpired:
         keeper.kill()
         keeper.wait()
+
+
+@contextlib.contextmanager
+def _sleep_keeper(active=True):
+    keeper = None
+    if active:
+        try:
+            keeper = subprocess.Popen(
+                ['/usr/bin/caffeinate', '-i', '-s', '-w', str(os.getpid())],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except OSError as error:
+            raise RuntimeError('Cannot acquire caffeinate sleep protection') from error
+    try:
+        yield keeper
+    finally:
+        _stop_keeper(keeper)
 
 
 def _prune_backups(directory, limit=50):
@@ -340,42 +337,31 @@ def run(mode='scheduled', account_name=None, run_id=None):
     try:
         with locked(state / 'run.lock'), signals():
             result = 0
-            bridge_keeper = None
             try:
-                if bridging_target is not None or agy_slot is not None:
-                    # Hold a system-sleep assertion across the T-1min DarkWake lead gap
-                    # so macOS cannot re-sleep before the target minute arrives.
-                    try:
-                        bridge_keeper = subprocess.Popen(
-                            ['/usr/bin/caffeinate', '-i', '-s', '-w', str(os.getpid())],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        )
-                    except OSError as error:
-                        raise RuntimeError('Cannot acquire caffeinate sleep protection') from error
-                for slot in slots:
-                    if mode == 'scheduled':
-                        result |= run_locked(cfg, accounts, state, slot, refresh_observations=True, jitter=True)
-                    else:
-                        result |= run_locked(cfg, accounts, state, slot)
-                if bridging_target is not None:
-                    wait_seconds = (bridging_target - dt.datetime.now(dt.timezone.utc)).total_seconds()
-                    if wait_seconds > 0:
-                        time.sleep(wait_seconds)
-                    if codex_bridge:
-                        result |= run_locked(cfg, accounts, state, upcoming_slot, refresh_observations=True, jitter=True)
-                    post_report = power_schedule.sync(cfg, backoff_seconds=3600)
-                    if not post_report['synced'] and not post_report.get('throttled'):
-                        print(post_report['message'], flush=True)
-                if agy_slot is not None:
-                    latest = occurrence(cfg)
-                    if agy_slot == latest:
-                        try:
-                            result |= agy_wake.run_slot(ROOT, plan, agy_slot, jitter=(mode == 'scheduled'))
-                        except (OSError, sqlite3.Error) as error:
-                            print(f'Antigravity run unavailable: {error}', file=sys.stderr)
-                            result |= 1
+                with _sleep_keeper(bridging_target is not None or agy_slot is not None):
+                    for slot in slots:
+                        if mode == 'scheduled':
+                            result |= run_locked(cfg, accounts, state, slot, refresh_observations=True, jitter=True)
+                        else:
+                            result |= run_locked(cfg, accounts, state, slot)
+                    if bridging_target is not None:
+                        wait_seconds = (bridging_target - dt.datetime.now(dt.timezone.utc)).total_seconds()
+                        if wait_seconds > 0:
+                            time.sleep(wait_seconds)
+                        if codex_bridge:
+                            result |= run_locked(cfg, accounts, state, upcoming_slot, refresh_observations=True, jitter=True)
+                        post_report = power_schedule.sync(cfg, backoff_seconds=3600)
+                        if not post_report['synced'] and not post_report.get('throttled'):
+                            print(post_report['message'], flush=True)
+                    if agy_slot is not None:
+                        latest = occurrence(cfg)
+                        if agy_slot == latest:
+                            try:
+                                result |= agy_wake.run_slot(ROOT, plan, agy_slot, jitter=(mode == 'scheduled'))
+                            except (OSError, sqlite3.Error) as error:
+                                print(f'Antigravity run unavailable: {error}', file=sys.stderr)
+                                result |= 1
             finally:
-                _stop_keeper(bridge_keeper)
                 if mode == 'scheduled':
                     rotate_log(ROOT / 'work/launcher.log')
             return result
@@ -391,87 +377,81 @@ def batch_timeout(cfg, count):
 
 def run_locked(cfg, accounts, state, slot, *, refresh_observations=False, jitter=False):
     ledger = Ledger(state / 'runs.sqlite3')
-    keeper = None
     deadline = time.monotonic() + batch_timeout(cfg, len(accounts))
     overall = 0
     executed_any = False
     try:
-        try:
-            keeper = subprocess.Popen(['/usr/bin/caffeinate', '-i', '-s', '-w', str(os.getpid())],
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError as error:
-            raise RuntimeError('Cannot acquire caffeinate sleep protection') from error
-        for account in accounts:
-            migrate_legacy_slot(ledger, account['name'], slot)
-            existing = ledger.db.execute(
-                'SELECT status FROM runs WHERE account=? AND occurrence=?',
-                (account['name'], slot),
-            ).fetchone()
-            if existing:
-                previous = existing[0]
-                overall |= int(previous != 'succeeded')
-                print(f'{account["name"]}: occurrence already recorded ({previous}); no duplicate request.')
-                continue
-            if jitter:
-                _sleep_jitter(
-                    SCHEDULED_ACCOUNT_JITTER_SECONDS if executed_any else SCHEDULED_INITIAL_JITTER_SECONDS,
-                    deadline,
-                )
-            executed_any = True
-            folder = ROOT / 'work/runs' / (now_fixed().strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:8])
-            folder.mkdir(parents=True, mode=0o700)
-            if not ledger.claim(account['name'], slot, folder):
-                folder.rmdir()
-                previous = ledger.db.execute('SELECT status FROM runs WHERE account=? AND occurrence=?', (account['name'], slot)).fetchone()[0]
-                overall |= int(previous != 'succeeded')
-                print(f'{account["name"]}: occurrence already recorded ({previous}); no duplicate request.')
-                continue
-            result, code, attempts = 'failed', 1, 0
-            import quota
-            quota_before = quota.read_cache(account)
-            if refresh_observations and (not quota_before or quota.stale(quota_before, time.time())) and deadline - time.monotonic() > 25:
-                try:
-                    quota.refresh_account(cfg, account, force=True)
-                    quota_before = quota.read_cache(account)
-                except Exception:
-                    pass
-            if quota_before.get('error'):
-                quota_before = {}
-            quota_started_at = time.time()
-            wake_model, wake_effort = resolve_wake_model(cfg, account)
-            try:
-                result, code, attempts = run_account(cfg, account, folder, deadline)
-            except Cancelled:
-                result, code = 'unknown', 130
-                raise
-            except (OSError, ValueError) as error:
-                (folder / 'error.txt').write_text(str(error))
-            finally:
-                quota_finished_at = time.time()
-                ledger.finish(account['name'], slot, result, code, attempts)
-                summary = dict(account=account['name'], occurrence=slot, status=result,
-                               exit_code=code, attempts=attempts, finished=stamp(), quota_timer_verified=False,
-                               wake_model=wake_model, wake_reasoning_effort=wake_effort)
-                summary['quota_before'] = {key: quota_before.get(key) for key in ('windows', 'updatedAt', 'fingerprint')}
-                summary['quota_started_at'] = quota_started_at
-                summary['quota_finished_at'] = quota_finished_at
-                (folder / 'result.json').write_text(json.dumps(summary, indent=2) + '\n')
-                if refresh_observations and result == 'succeeded' and deadline - time.monotonic() > 12:
+        with _sleep_keeper():
+            for account in accounts:
+                migrate_legacy_slot(ledger, account['name'], slot)
+                existing = ledger.db.execute(
+                    'SELECT status FROM runs WHERE account=? AND occurrence=?',
+                    (account['name'], slot),
+                ).fetchone()
+                if existing:
+                    previous = existing[0]
+                    overall |= int(previous != 'succeeded')
+                    print(f'{account["name"]}: occurrence already recorded ({previous}); no duplicate request.')
+                    continue
+                if jitter:
+                    _sleep_jitter(
+                        SCHEDULED_ACCOUNT_JITTER_SECONDS if executed_any else SCHEDULED_INITIAL_JITTER_SECONDS,
+                        deadline,
+                    )
+                executed_any = True
+                folder = ROOT / 'work/runs' / (now_fixed().strftime('%Y%m%dT%H%M%S') + '-' + uuid.uuid4().hex[:8])
+                folder.mkdir(parents=True, mode=0o700)
+                if not ledger.claim(account['name'], slot, folder):
+                    folder.rmdir()
+                    previous = ledger.db.execute('SELECT status FROM runs WHERE account=? AND occurrence=?', (account['name'], slot)).fetchone()[0]
+                    overall |= int(previous != 'succeeded')
+                    print(f'{account["name"]}: occurrence already recorded ({previous}); no duplicate request.')
+                    continue
+                result, code, attempts = 'failed', 1, 0
+                import quota
+                quota_before = quota.read_cache(account)
+                if refresh_observations and (not quota_before or quota.stale(quota_before, time.time())) and deadline - time.monotonic() > 25:
                     try:
                         quota.refresh_account(cfg, account, force=True)
+                        quota_before = quota.read_cache(account)
                     except Exception:
                         pass
-                wake_log = ROOT / 'work/wake.log'
-                rotate_log(wake_log)
-                with wake_log.open('a') as log:
-                    log.write(json.dumps({**summary, 'log': str(folder)}) + '\n')
-                print(f'{account["name"]}: {result} (exit {code}); logs: {folder}', flush=True)
-            overall |= int(result != 'succeeded')
-        return overall
+                if quota_before.get('error'):
+                    quota_before = {}
+                quota_started_at = time.time()
+                wake_model, wake_effort = resolve_wake_model(cfg, account)
+                try:
+                    result, code, attempts = run_account(cfg, account, folder, deadline)
+                except Cancelled:
+                    result, code = 'unknown', 130
+                    raise
+                except (OSError, ValueError) as error:
+                    (folder / 'error.txt').write_text(str(error))
+                finally:
+                    quota_finished_at = time.time()
+                    ledger.finish(account['name'], slot, result, code, attempts)
+                    summary = dict(account=account['name'], occurrence=slot, status=result,
+                                   exit_code=code, attempts=attempts, finished=stamp(), quota_timer_verified=False,
+                                   wake_model=wake_model, wake_reasoning_effort=wake_effort)
+                    summary['quota_before'] = {key: quota_before.get(key) for key in ('windows', 'updatedAt', 'fingerprint')}
+                    summary['quota_started_at'] = quota_started_at
+                    summary['quota_finished_at'] = quota_finished_at
+                    (folder / 'result.json').write_text(json.dumps(summary, indent=2) + '\n')
+                    if refresh_observations and result == 'succeeded' and deadline - time.monotonic() > 12:
+                        try:
+                            quota.refresh_account(cfg, account, force=True)
+                        except Exception:
+                            pass
+                    wake_log = ROOT / 'work/wake.log'
+                    rotate_log(wake_log)
+                    with wake_log.open('a') as log:
+                        log.write(json.dumps({**summary, 'log': str(folder)}) + '\n')
+                    print(f'{account["name"]}: {result} (exit {code}); logs: {folder}', flush=True)
+                overall |= int(result != 'succeeded')
+            return overall
     finally:
         ledger.close()
         prune_run_dirs(ROOT / 'work/runs')
-        _stop_keeper(keeper)
 
 
 def _parse_supported_efforts(entry):
@@ -496,10 +476,9 @@ def _read_codex_models_cache(cache_path):
     if stamp_val is None:
         return []
     key = (str(cache_path), stamp_val)
-    with _CACHE_LOCK:
-        cached = _MODELS_CACHE.get(key)
+    cached = _MODELS_CACHE.get(key)
     if cached is not None:
-        return list(cached)
+        return cached
     try:
         payload = json.loads(cache_path.read_text(encoding='utf-8'))
     except (OSError, json.JSONDecodeError):
@@ -507,8 +486,7 @@ def _read_codex_models_cache(cache_path):
     raw_models = payload.get('models') if isinstance(payload, dict) else None
     if not isinstance(raw_models, list):
         return []
-    visible = []
-    fallback = []
+    visible, fallback = [], []
     for item in raw_models:
         if not isinstance(item, dict):
             continue
@@ -526,12 +504,7 @@ def _read_codex_models_cache(cache_path):
         fallback.append(entry)
         if item.get('visibility', 'list') == 'list':
             visible.append(entry)
-    result = tuple(visible or fallback)
-    with _CACHE_LOCK:
-        if len(_MODELS_CACHE) >= 16:
-            _MODELS_CACHE.clear()
-        _MODELS_CACHE[key] = result
-    return list(result)
+    return _MODELS_CACHE.set(key, tuple(visible or fallback))
 
 
 def available_codex_models(codex_home=None, cfg=None):
@@ -728,7 +701,7 @@ def manage(action):
         print(f'Configured schedule: {", ".join(scheduling.times(cfg))} {cfg["target_timezone"]}; clock: {stamp()}')
         path = ROOT / '.local/state/runs.sqlite3'
         if path.exists():
-            with sqlite3.connect(f'file:{path}?mode=ro', uri=True) as db:
+            with open_sqlite_ro(path) as db:
                 for row in db.execute('SELECT account,occurrence,status,finished,exit_code,log FROM runs ORDER BY started DESC LIMIT 10'):
                     print(row)
                 due = occurrence(cfg)

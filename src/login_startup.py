@@ -1,20 +1,17 @@
 """Login launch agent for the menu application."""
 import os
-from pathlib import Path
 import plistlib
 import subprocess
-import threading
 
 import wake
-from app_identifiers import BUNDLE_ID, LOGIN_LABEL as LABEL
-from runtime import file_stamp, locked
+from app_identifiers import LOGIN_LABEL as LABEL, login_agent_path, resolve_app_bundle
+from runtime import BoundedCache, file_stamp, locked
 
-_CONFIGURED_CACHE_LOCK = threading.Lock()
-_CONFIGURED_CACHE = {}
+_CONFIGURED_CACHE = BoundedCache(8)
 
 
 def target():
-    return Path.home() / 'Library/LaunchAgents' / f'{LABEL}.plist'
+    return login_agent_path()
 
 
 def configured():
@@ -23,8 +20,7 @@ def configured():
     if stamp is None:
         return False
     key = (str(path), LABEL, stamp)
-    with _CONFIGURED_CACHE_LOCK:
-        cached = _CONFIGURED_CACHE.get(key)
+    cached = _CONFIGURED_CACHE.get(key)
     if cached is not None:
         return cached
     try:
@@ -32,11 +28,7 @@ def configured():
         result = data.get('Label') == LABEL and data.get('RunAtLoad') is True
     except (OSError, ValueError, plistlib.InvalidFileException):
         result = False
-    with _CONFIGURED_CACHE_LOCK:
-        if len(_CONFIGURED_CACHE) >= 8:
-            _CONFIGURED_CACHE.clear()
-        _CONFIGURED_CACHE[key] = result
-    return result
+    return _CONFIGURED_CACHE.set(key, result)
 
 
 def set_enabled(enabled):
@@ -45,13 +37,7 @@ def set_enabled(enabled):
     service = f'{domain}/{LABEL}'
     with locked(wake.ROOT / '.local/state/menu-login.lock'):
         if enabled:
-            app = Path('/Applications/LimitArc.app')
-            try:
-                info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
-            except (OSError, ValueError, plistlib.InvalidFileException):
-                info = {}
-            if info.get('CFBundleIdentifier') != BUNDLE_ID or info.get('ProjectRoot') != str(wake.ROOT):
-                app = wake.ROOT / 'exports/LimitArc.app'
+            app = resolve_app_bundle(wake.ROOT)
             if not (app / 'Contents/MacOS/LimitArc').is_file():
                 raise ValueError('请先运行 src/menu.sh 构建菜单栏应用。')
             path.parent.mkdir(parents=True, exist_ok=True)

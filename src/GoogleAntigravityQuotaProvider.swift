@@ -89,8 +89,21 @@ struct AntigravityQuotaGroup: Identifiable, Equatable, Sendable, Codable {
     let buckets: [AntigravityQuotaBucket]
 
     func primaryBucket(_ window: String) -> AntigravityQuotaBucket? {
-        let matches = buckets.filter { $0.window?.lowercased() == window }
-        return matches.first { ["gemini-" + window, "3p-" + window].contains($0.id.bucketID) } ?? matches.first
+        guard let key = AntigravityQuotaBucket.normalizedWindowKey(window) else { return nil }
+        let matches = buckets.filter { $0.windowKey == key }
+        let measured = matches.filter { $0.remainingPercent != nil }
+        let candidates = measured.isEmpty ? matches : measured
+        return candidates.first { $0.id.bucketID == "gemini-" + key || $0.id.bucketID == "3p-" + key }
+            ?? candidates.first
+    }
+
+    var additionalBuckets: [AntigravityQuotaBucket] {
+        buckets.filter { bucket in
+            switch bucket.windowKey {
+            case "5h", "weekly", "30d": return false
+            default: return bucket.remainingPercent != nil
+            }
+        }
     }
 }
 
@@ -107,10 +120,38 @@ struct AntigravityQuotaBucket: Identifiable, Equatable, Sendable, Codable {
     let remainingFraction: Double?
     let resetTime: Date?
 
-    var remainingPercent: Double? { remainingFraction.map { $0 * 100 } }
+    var remainingPercent: Double? {
+        guard let remainingFraction, (0...1).contains(remainingFraction) else { return nil }
+        return remainingFraction * 100
+    }
+
+    fileprivate static func normalizedWindowKey(_ window: String?) -> String? {
+        guard let key = window?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else { return nil }
+        switch key {
+        case "5h", "5 hours", "5-hour": return "5h"
+        case "7d", "7 days", "7-day", "weekly": return "weekly"
+        case "30d", "30 days", "30-day": return "30d"
+        default: return key
+        }
+    }
+
+    var windowKey: String? { Self.normalizedWindowKey(window) }
+
+    var windowTitle: String {
+        switch windowKey {
+        case "daily": return "每天"
+        case "monthly": return "每月"
+        default:
+            for label in [window, name].compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) })
+            where !label.isEmpty {
+                return label
+            }
+            return id.bucketID
+        }
+    }
 
     func estimatedReset(fetchedAt: Date, now: Date) -> Bool {
-        guard window?.lowercased() == "5h", let resetTime else { return false }
+        guard windowKey == "5h", let resetTime else { return false }
         return fetchedAt < resetTime && resetTime <= now
             && now.timeIntervalSince(fetchedAt) < 5 * 60 * 60
     }
@@ -391,6 +432,10 @@ func antigravityHexFilename(for id: String) -> String {
     Data(id.utf8).map { String(format: "%02x", $0) }.joined() + ".json"
 }
 
+func antigravityQuotaCacheURL(root: URL, accountID: String) -> URL {
+    root.appendingPathComponent(".local/antigravity-quota").appendingPathComponent(antigravityHexFilename(for: accountID))
+}
+
 private final class AntigravityISO8601Parser: @unchecked Sendable {
     static let shared = AntigravityISO8601Parser()
     private let lock = NSLock()
@@ -456,7 +501,7 @@ actor GoogleAntigravityQuotaProvider {
     private var lastError: AntigravityQuotaError?
     private var rateLimitDeadline: Date?
     private var autoRetryAt: Date?
-    private var nextAutoRefreshAt: Date?
+    private var automaticPollAnchor: Date?
     private var consecutiveTransientFailures = 0
     private var authFailureRevision: ObservedLoginRevision?
     private var cliFailureFingerprint: AntigravityQuotaCLI.BinaryFingerprint?
@@ -507,7 +552,7 @@ actor GoogleAntigravityQuotaProvider {
         } else if let profileID, savedQuota?.profileID == profileID {
             savedQuota?.cliIdentity
         } else { nil }
-        nextAutoRefreshAt = snapshot.map { $0.fetchedAt.addingTimeInterval(autoRefreshInterval) }
+        automaticPollAnchor = snapshot?.fetchedAt
         let stale = Self.needsUpdate(snapshot, at: now())
         initialState = AntigravityQuotaState(status: snapshot == nil ? .idle : stale ? .stale : .success,
                                              snapshot: snapshot, isStale: stale, lastError: nil, retryAt: nil)
@@ -572,30 +617,29 @@ actor GoogleAntigravityQuotaProvider {
         now()
     }
 
-    /// Returns the exact next due date for automatic background polling, or
-    /// `nil` when automatic polling is halted by a persistent provider lock.
-    func nextAutomaticPollDate() -> Date? {
+    private func automaticDueDate(interval: TimeInterval) -> Date? {
+        let scheduled = automaticPollAnchor?.addingTimeInterval(interval)
+        guard let autoRetryAt else { return scheduled }
+        return max(scheduled ?? autoRetryAt, autoRetryAt)
+    }
+
+    /// Returns the next due date, including any backoff, or nil for a persistent provider lock.
+    func nextAutomaticPollDate(interval: TimeInterval? = nil) -> Date? {
+        let interval = interval ?? autoRefreshInterval
         let current = state()
         switch current.lastError {
         case .providerRestricted, .protectionUnavailable:
             return nil
         case .rateLimited:
-            return current.retryAt ?? now().addingTimeInterval(autoRefreshInterval)
+            return current.retryAt ?? now().addingTimeInterval(interval)
         case .authenticationRequired, .accessDenied:
-            return canRecoverFromAuthPause() ? now() : now().addingTimeInterval(autoRefreshInterval)
+            return canRecoverFromAuthPause() ? now() : now().addingTimeInterval(interval)
         case .executableUnavailable, .unsupportedVersion:
-            return canRecoverFromCLIPause() ? now() : now().addingTimeInterval(autoRefreshInterval)
+            return canRecoverFromCLIPause() ? now() : now().addingTimeInterval(interval)
         default:
             break
         }
-        var due = nextAutoRefreshAt
-        if let autoRetryAt {
-            due = max(due ?? .distantPast, autoRetryAt)
-        }
-        if let due {
-            return due
-        }
-        return current.status == .success ? now().addingTimeInterval(autoRefreshInterval) : now()
+        return automaticDueDate(interval: interval) ?? (current.status == .success ? now().addingTimeInterval(interval) : now())
     }
 
     private func readViaCLI() async throws -> AntigravityQuotaRead {
@@ -660,14 +704,8 @@ actor GoogleAntigravityQuotaProvider {
            onDisk.fetchedAt > (cached?.fetchedAt ?? .distantPast) {
             onDisk.retainAccountEmail(from: cached)
             cached = onDisk
-            lastError = nil
-            rateLimitDeadline = nil
-            autoRetryAt = nil
-            consecutiveTransientFailures = 0
-            authFailureRevision = nil
-            cliFailureFingerprint = nil
-            cliUnavailablePaused = false
-            nextAutoRefreshAt = onDisk.fetchedAt.addingTimeInterval(autoRefreshInterval)
+            clearFailureState()
+            automaticPollAnchor = onDisk.fetchedAt
         }
         let isStale = cached != nil && (lastError != nil || Self.needsUpdate(cached, at: now()))
 
@@ -687,11 +725,11 @@ actor GoogleAntigravityQuotaProvider {
                                      lastError: lastError, retryAt: displayedRetryAt)
     }
 
-    func shouldRefresh(force: Bool) -> Bool {
-        shouldRefresh(force: force, observedLogin: nil)
+    func shouldRefresh(force: Bool, interval: TimeInterval? = nil) -> Bool {
+        shouldRefresh(force: force, observedLogin: nil, interval: interval ?? autoRefreshInterval)
     }
 
-    private func shouldRefresh(force: Bool, observedLogin: ObservedLoginRevision?) -> Bool {
+    private func shouldRefresh(force: Bool, observedLogin: ObservedLoginRevision?, interval: TimeInterval) -> Bool {
         let current = state()
         guard current.lastError != .providerRestricted,
               current.lastError != .protectionUnavailable,
@@ -709,12 +747,8 @@ actor GoogleAntigravityQuotaProvider {
         default:
             break
         }
-        let currentNow = now()
-        if let autoRetryAt, currentNow < autoRetryAt {
-            return false
-        }
-        if let nextAutoRefreshAt {
-            return currentNow >= nextAutoRefreshAt
+        if let due = automaticDueDate(interval: interval) {
+            return now() >= due
         }
         return current.status != .success
     }
@@ -740,7 +774,7 @@ actor GoogleAntigravityQuotaProvider {
         return try await readViaCLI()
     }
 
-    func refresh(force: Bool = false, recovery: Bool = false,
+    func refresh(force: Bool = false, recovery: Bool = false, interval: TimeInterval? = nil,
                  verifySwitchedLogin: (@Sendable (String) -> Bool)? = nil,
                  reader: (@Sendable () async throws -> AntigravityQuotaRead)? = nil) async -> AntigravityQuotaState {
         let task: Task<AntigravityQuotaState, Never>
@@ -766,7 +800,7 @@ actor GoogleAntigravityQuotaProvider {
                 }
             }
             guard !Task.isCancelled,
-                  recovery || shouldRefresh(force: force, observedLogin: beforeObserved) else {
+                  recovery || shouldRefresh(force: force, observedLogin: beforeObserved, interval: interval ?? autoRefreshInterval) else {
                 return state()
             }
             if force && !recovery { lastManualAttempt = now() }
@@ -826,77 +860,47 @@ actor GoogleAntigravityQuotaProvider {
                         }
                     }
                     catch { NSLog("LimitArc could not save the Antigravity quota cache") }
-                    lastError = nil
-                    rateLimitDeadline = nil
-                    autoRetryAt = nil
-                    consecutiveTransientFailures = 0
-                    authFailureRevision = nil
-                    cliFailureFingerprint = nil
-                    cliUnavailablePaused = false
-                    nextAutoRefreshAt = fetchedAt.addingTimeInterval(autoRefreshInterval)
+                    clearFailureState()
+                    automaticPollAnchor = fetchedAt
                 } catch is CancellationError {
                     guard self.contextGeneration == generation, self.refreshTaskID == taskID else { return self.state() }
-                    autoRetryAt = max(autoRetryAt ?? .distantPast, now().addingTimeInterval(5))
+                    scheduleCancellationRetry()
                 } catch {
                     guard self.contextGeneration == generation, self.refreshTaskID == taskID else { return self.state() }
                     if Task.isCancelled {
-                        autoRetryAt = max(autoRetryAt ?? .distantPast, now().addingTimeInterval(5))
+                        scheduleCancellationRetry()
                     } else {
                         let classified = error as? AntigravityQuotaError ?? .processIO
-                        lastError = classified
                         switch classified {
                         case .rateLimited:
+                            clearFailureState(keepTransientCount: true)
                             rateLimitDeadline = requestGuard == nil ? now().addingTimeInterval(AntigravityRequestGuard.rateLimitCooldown) : nil
-                            autoRetryAt = nil
-                            authFailureRevision = nil
-                            cliFailureFingerprint = nil
-                            cliUnavailablePaused = false
                         case .providerRestricted, .protectionUnavailable:
-                            rateLimitDeadline = nil
-                            autoRetryAt = nil
-                            authFailureRevision = nil
-                            cliFailureFingerprint = nil
-                            cliUnavailablePaused = false
+                            clearFailureState(keepTransientCount: true)
                         case .authenticationRequired, .accessDenied:
-                            rateLimitDeadline = nil
-                            autoRetryAt = nil
-                            consecutiveTransientFailures = 0
+                            clearFailureState()
                             authFailureRevision = currentObservedLoginRevision(raw: .some(requestRevision))
-                            cliFailureFingerprint = nil
-                            cliUnavailablePaused = false
                         case .executableUnavailable:
-                            rateLimitDeadline = nil
-                            autoRetryAt = nil
-                            consecutiveTransientFailures = 0
-                            authFailureRevision = nil
-                            cliFailureFingerprint = nil
+                            clearFailureState()
                             cliUnavailablePaused = true
                         case .unsupportedVersion:
-                            rateLimitDeadline = nil
-                            autoRetryAt = nil
-                            consecutiveTransientFailures = 0
-                            authFailureRevision = nil
+                            clearFailureState()
                             cliFailureFingerprint = currentCLIBinaryFingerprint()
                             cliUnavailablePaused = true
                         default:
-                            rateLimitDeadline = nil
-                            authFailureRevision = nil
-                            cliFailureFingerprint = nil
-                            cliUnavailablePaused = false
+                            let previousRetryAt = autoRetryAt
+                            clearFailureState(keepTransientCount: true)
                             let failedAt = now()
+                            automaticPollAnchor = failedAt
                             if force {
-                                let floor = failedAt.addingTimeInterval(Self.autoBackoffIntervals[0])
-                                let next = max(autoRetryAt ?? .distantPast, floor)
-                                autoRetryAt = next
-                                nextAutoRefreshAt = max(nextAutoRefreshAt ?? .distantPast, next)
+                                autoRetryAt = max(previousRetryAt ?? .distantPast, failedAt.addingTimeInterval(Self.autoBackoffIntervals[0]))
                             } else {
                                 consecutiveTransientFailures += 1
                                 let index = min(consecutiveTransientFailures - 1, Self.autoBackoffIntervals.count - 1)
-                                let next = failedAt.addingTimeInterval(Self.autoBackoffIntervals[index])
-                                autoRetryAt = next
-                                nextAutoRefreshAt = next
+                                autoRetryAt = failedAt.addingTimeInterval(Self.autoBackoffIntervals[index])
                             }
                         }
+                        lastError = classified
                     }
                 }
                 if self.contextGeneration == generation && self.refreshTaskID == taskID {
@@ -927,6 +931,20 @@ actor GoogleAntigravityQuotaProvider {
         )
     }
 
+    private func clearFailureState(keepTransientCount: Bool = false) {
+        lastError = nil
+        rateLimitDeadline = nil
+        autoRetryAt = nil
+        if !keepTransientCount { consecutiveTransientFailures = 0 }
+        authFailureRevision = nil
+        cliFailureFingerprint = nil
+        cliUnavailablePaused = false
+    }
+
+    private func scheduleCancellationRetry() {
+        autoRetryAt = max(autoRetryAt ?? .distantPast, now().addingTimeInterval(5))
+    }
+
     private func cancelWaiter(_ id: UUID, taskID: UUID) {
         guard refreshTaskID == taskID else { return }
         refreshWaiters.remove(id)
@@ -934,7 +952,7 @@ actor GoogleAntigravityQuotaProvider {
             refreshTask?.cancel()
             refreshTask = nil
             refreshTaskID = nil
-            autoRetryAt = max(autoRetryAt ?? .distantPast, now().addingTimeInterval(5))
+            scheduleCancellationRetry()
         }
     }
 
@@ -944,9 +962,7 @@ actor GoogleAntigravityQuotaProvider {
         refreshTask?.cancel()
         refreshTask = nil
         refreshTaskID = nil
-        if hadTask {
-            autoRetryAt = max(autoRetryAt ?? .distantPast, now().addingTimeInterval(5))
-        }
+        if hadTask { scheduleCancellationRetry() }
     }
 
     func cancelRefreshAndWait() async {
@@ -979,15 +995,9 @@ actor GoogleAntigravityQuotaProvider {
         self.verifiedCLIIdentity = cachedSnapshot?.cliIdentity
         self.requestGuard = requestGuard
         self.isUnlinked = false
-        self.lastError = nil
-        self.rateLimitDeadline = nil
-        self.autoRetryAt = nil
-        self.consecutiveTransientFailures = 0
-        self.authFailureRevision = nil
-        self.cliFailureFingerprint = nil
-        self.cliUnavailablePaused = false
+        clearFailureState()
         self.lastManualAttempt = nil
-        self.nextAutoRefreshAt = now().addingTimeInterval(autoRefreshInterval)
+        self.automaticPollAnchor = now()
         if var snap = cachedSnapshot {
             snap.accountID = accountID
             if let profileID {
@@ -1016,6 +1026,15 @@ enum AntigravityUsageJSON {
 
         struct Payload: Decodable {
             let groups: [Group]
+            let tierDisplayName: String?
+
+            enum CodingKeys: String, CodingKey { case groups, tierDisplayName }
+
+            init(from decoder: Decoder) throws {
+                let fields = try decoder.container(keyedBy: CodingKeys.self)
+                groups = try fields.decode([Group].self, forKey: .groups)
+                tierDisplayName = try? fields.decode(String.self, forKey: .tierDisplayName)
+            }
         }
 
         struct Group: Decodable {
@@ -1037,6 +1056,10 @@ enum AntigravityUsageJSON {
     }
 
     static func parse(_ data: Data) throws -> [AntigravityQuotaGroup] {
+        try reading(data).groups
+    }
+
+    static func reading(_ data: Data) throws -> AntigravityQuotaRead {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         guard let response = try? decoder.decode(Response.self, from: data),
@@ -1045,7 +1068,8 @@ enum AntigravityUsageJSON {
             throw AntigravityQuotaError.invalidResponse
         }
 
-        return try normalize(payload)
+        return AntigravityQuotaRead(groups: try normalize(payload),
+                                    subscriptionTier: AntigravityQuotaCLI.safeTier(payload.tierDisplayName))
     }
 
     private static func normalize(_ payload: Response.Payload) throws -> [AntigravityQuotaGroup] {
@@ -1140,13 +1164,16 @@ struct AntigravityQuotaCLI: Sendable {
             throw Self.classifyFailure(stdout: usage.stdout, stderr: usage.stderr, timedOut: false)
         }
         do {
-            let groups = try AntigravityUsageJSON.parse(usage.stdout)
-            let email = log.flatMap { url -> String? in
-                guard let file = try? FileHandle(forReadingFrom: url),
-                      let data = try? Self.readCapture(file) else { return nil }
-                return Self.accountEmail(in: data)
+            var reading = try AntigravityUsageJSON.reading(usage.stdout)
+            if let log, let file = try? FileHandle(forReadingFrom: log),
+               let data = try? Self.readCapture(file), let email = Self.accountEmail(in: data) {
+                reading.cliIdentity = Self.identityHash(forEmail: email)
+                reading.accountEmail = email
+                if reading.subscriptionTier == nil {
+                    reading.subscriptionTier = Self.reportedTier(in: data)
+                }
             }
-            return AntigravityQuotaRead(groups: groups, cliIdentity: email.map(Self.identityHash(forEmail:)), accountEmail: email)
+            return reading
         } catch {
             // Diagnostics stay inside the provider. Expose only a classified error.
             let classified = Self.classifyFailure(stdout: usage.stdout, stderr: usage.stderr, timedOut: false)
@@ -1175,6 +1202,31 @@ struct AntigravityQuotaCLI: Sendable {
             source.substring(with: $0.range(at: 1)).lowercased()
         })
         return identities.count == 1 ? identities.first : nil
+    }
+
+    static func safeTier(_ raw: String?) -> String? {
+        guard let tier = raw?.trimmingCharacters(in: .whitespacesAndNewlines), (1...64).contains(tier.count),
+              tier.range(of: #"^[\p{L}\p{N}][\p{L}\p{N} ._+()/-]*$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        return tier
+    }
+
+    static func reportedTier(in log: Data) -> String? {
+        // Use only the provider's tier update for this usage invocation.
+        let source = String(decoding: log, as: UTF8.self) as NSString
+        let pattern = #"(?m)\b[\w-]+\.go:\d+\]\s+\[AuthProvider\] SetUserTier called with userTier: "([^"\r\n]*)", tierDisplayName: "([^"\r\n]*)"\s*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let last = regex.matches(in: source as String, range: NSRange(location: 0, length: source.length)).last else {
+            return nil
+        }
+        if let display = safeTier(source.substring(with: last.range(at: 2))) { return display }
+        switch source.substring(with: last.range(at: 1)).lowercased() {
+        case "free-tier": return "Free"
+        case "g1-pro-tier": return "Pro"
+        case "g1-ultra-tier": return "Ultra"
+        default: return safeTier(source.substring(with: last.range(at: 1)))
+        }
     }
 
     static func identityHash(forEmail email: String) -> String {

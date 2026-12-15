@@ -6,20 +6,20 @@ extension MenuApp {
     @objc func showLatestAntigravityExecution() { readExecutionDetails(time: nil, records: false, service: .antigravity) }
 
     @objc func showLocalUsageStats() {
+        fetchAndShowDetailsAlert(action: "usage-stats", arguments: ["--days", "7"],
+                                 title: "Codex 本地用量统计", failureDetails: "暂时无法读取本地用量统计，请稍后重试。")
+    }
+
+    private func fetchAndShowDetailsAlert(action: String, arguments: [String] = [], title: String, failureDetails: String) {
         guard !readingDetails else { return }
         let fromSettings = accountManagerWindow?.isVisible == true && !popover.isShown
         readingDetails = true
-        render()
-        syncAccountManagerModel()
-        backend("usage-stats", arguments: ["--days", "7"]) { code, output in
+        syncUI(render: true)
+        backend(action, arguments: arguments) { code, output in
             self.readingDetails = false
-            self.render()
-            self.syncAccountManagerModel()
+            self.syncUI(render: true)
             self.popover.performClose(nil)
-            let alert = self.executionAlert(
-                title: "Codex 本地用量统计",
-                details: code == 0 ? output : "暂时无法读取本地用量统计，请稍后重试。"
-            )
+            let alert = self.executionAlert(title: title, details: code == 0 ? output : failureDetails)
             NSApp.activate(ignoringOtherApps: true)
             alert.runModal()
             self.restoreCallerWindow(fromManager: fromSettings)
@@ -60,32 +60,12 @@ extension MenuApp {
 
     func readExecutionDetails(time: String?, records: Bool = false, service: PanelService? = nil) {
         if let time = time { previewWakeAction(time: time, service: service); return }
-        guard !readingDetails else { return }
-        let fromSettings = accountManagerWindow?.isVisible == true && !popover.isShown
         let isAntigravity = (service ?? selectedService) == .antigravity
-        let actionName: String
-        let alertTitle: String
-        if isAntigravity {
-            actionName = records ? "agy-wake-records" : "agy-execution-details"
-            alertTitle = records ? "Antigravity 唤醒记录" : "Antigravity 最近执行详情"
-        } else {
-            actionName = records ? "wake-records" : "execution-details"
-            alertTitle = records ? "唤醒记录" : "最近执行详情"
-        }
-        readingDetails = true
-        render()
-        syncAccountManagerModel()
-        backend(actionName) { code, output in
-            self.readingDetails = false
-            self.render()
-            self.syncAccountManagerModel()
-            self.popover.performClose(nil)
-            let alert = self.executionAlert(title: alertTitle,
-                                           details: code == 0 ? output : "暂时无法读取执行记录，请稍后重试。")
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
-            self.restoreCallerWindow(fromManager: fromSettings)
-        }
+        let actionName = isAntigravity ? (records ? "agy-wake-records" : "agy-execution-details")
+            : (records ? "wake-records" : "execution-details")
+        let alertTitle = isAntigravity ? (records ? "Antigravity 唤醒记录" : "Antigravity 最近执行详情")
+            : (records ? "唤醒记录" : "最近执行详情")
+        fetchAndShowDetailsAlert(action: actionName, title: alertTitle, failureDetails: "暂时无法读取执行记录，请稍后重试。")
     }
 
     func bankedResetDetails(for account: AccountCard) -> BankedResetDetails? {
@@ -242,14 +222,12 @@ extension MenuApp {
 
     func saveSchedule(times: [String], disabled: [String], returnPage: PopoverPage = .main, fromSettings: Bool = false) {
         updatingSchedule = true
-        render()
-        syncAccountManagerModel()
+        syncUI(render: true)
         backend("schedule-set", arguments: ["--time", times.joined(separator: ","), "--disabled", disabled.joined(separator: ",")]) { code, output in
             self.updatingSchedule = false
             self.message = output.isEmpty ? (code == 0 ? "定时已保存。" : "定时设置未保存。") : output
             self.refresh()
-            self.render()
-            self.syncAccountManagerModel()
+            self.syncUI(render: true)
             if code != 0 {
                 self.reportOperationIssue("定时设置未保存", details: self.message)
             } else {
@@ -277,12 +255,10 @@ extension MenuApp {
         let fromSettings = accountManagerWindow?.isVisible == true && !popover.isShown
         let isAntigravity = (service ?? selectedService) == .antigravity
         readingDetails = true
-        render()
-        syncAccountManagerModel()
+        syncUI(render: true)
         backend(isAntigravity ? "agy-wake-preview" : "wake-preview", arguments: time.map { ["--time", $0] } ?? []) { code, output in
             self.readingDetails = false
-            self.render()
-            self.syncAccountManagerModel()
+            self.syncUI(render: true)
             self.popover.performClose(nil)
             NSApp.activate(ignoringOtherApps: true)
             guard code == 0, let data = output.data(using: .utf8),
@@ -301,17 +277,15 @@ extension MenuApp {
     func executeWakeAction(_ preview: WakeActionPreview, isAntigravity: Bool = false, fromSettings: Bool = false) {
         guard !waking else { return }
         waking = true
-        render()
-        syncAccountManagerModel()
+        syncUI(render: true)
         restoreCallerWindow(fromManager: fromSettings)
         let arguments = ["--token", preview.token] + (preview.time.map { ["--time", $0] } ?? [])
         backend(isAntigravity ? "agy-wake-execute" : "wake-execute", arguments: arguments,
                 timeout: preview.executionTimeout) { code, output in
             self.waking = false
-            self.render()
-            self.syncAccountManagerModel()
-            self.refresh()
+            self.syncUI(render: true)
             if isAntigravity {
+                self.refresh()
                 self.refreshAntigravityQuota(cachedOnly: true)
             } else {
                 self.refreshQuota()

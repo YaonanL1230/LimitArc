@@ -8,6 +8,7 @@ struct CodexWidgetAccount: Codable, Equatable, Identifiable {
     let isCurrent: Bool
     let fiveHourPercent: Double?
     let weeklyPercent: Double?
+    var thirtyDayPercent: Double? = nil
     var isSavedOAuth: Bool? = nil
 }
 
@@ -20,6 +21,15 @@ struct AntigravityWidgetAccount: Codable, Equatable, Identifiable {
     let geminiWeekly: Double?
     let claude5h: Double?
     let claudeWeekly: Double?
+    var geminiThirtyDay: Double? = nil
+    var claudeThirtyDay: Double? = nil
+    var geminiAdditionalWindows: [DesktopQuotaWindow]? = nil
+    var claudeAdditionalWindows: [DesktopQuotaWindow]? = nil
+}
+
+struct DesktopQuotaWindow: Equatable, Codable {
+    let title: String
+    let percent: Double
 }
 
 struct WidgetMonitoredRoute: Codable, Equatable {
@@ -56,20 +66,27 @@ struct LimitArcWidgetSnapshot: Codable, Equatable {
                             antigravityAccounts: [], wakeSummaryText: "唤醒 –")
 }
 
+struct PosixFileStamp: Equatable, Sendable {
+    let dev: dev_t
+    let ino: ino_t
+    let size: off_t
+    let mtimeSec: Int
+    let mtimeNsec: Int
+
+    static func of(_ path: String) -> Self? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        return Self(dev: st.st_dev, ino: st.st_ino, size: st.st_size,
+                    mtimeSec: st.st_mtimespec.tv_sec, mtimeNsec: st.st_mtimespec.tv_nsec)
+    }
+}
+
 // Single writer in the menu app. WidgetKit readers always see a complete file.
 struct WidgetSnapshotStore {
     let fileURL: URL
 
-    private struct FileStamp: Equatable {
-        let dev: dev_t
-        let ino: ino_t
-        let size: off_t
-        let mtimeSec: Int
-        let mtimeNsec: Int
-    }
-
     private struct CacheEntry {
-        let stamp: FileStamp
+        let stamp: PosixFileStamp
         let snapshot: LimitArcWidgetSnapshot?
     }
 
@@ -79,21 +96,9 @@ struct WidgetSnapshotStore {
         private let decoder = JSONDecoder()
         private let encoder = JSONEncoder()
 
-        static func fileStamp(for path: String) -> FileStamp? {
-            var st = stat()
-            guard stat(path, &st) == 0 else { return nil }
-            return FileStamp(
-                dev: st.st_dev,
-                ino: st.st_ino,
-                size: st.st_size,
-                mtimeSec: st.st_mtimespec.tv_sec,
-                mtimeNsec: st.st_mtimespec.tv_nsec
-            )
-        }
-
         func read(url: URL) -> LimitArcWidgetSnapshot? {
             let path = url.path
-            guard let stamp = Self.fileStamp(for: path) else {
+            guard let stamp = PosixFileStamp.of(path) else {
                 lock.withLock { _ = entries.removeValue(forKey: path) }
                 return nil
             }
@@ -105,7 +110,7 @@ struct WidgetSnapshotStore {
                 return nil
             }
             let decoded = lock.withLock { try? decoder.decode(LimitArcWidgetSnapshot.self, from: data) }
-            let postStamp = Self.fileStamp(for: path) ?? stamp
+            let postStamp = PosixFileStamp.of(path) ?? stamp
             lock.withLock {
                 if entries.count >= 16 { entries.removeAll(keepingCapacity: true) }
                 entries[path] = CacheEntry(stamp: postStamp, snapshot: decoded)
@@ -119,7 +124,7 @@ struct WidgetSnapshotStore {
 
         func store(_ snapshot: LimitArcWidgetSnapshot, for url: URL) {
             let path = url.path
-            guard let stamp = Self.fileStamp(for: path) else { return }
+            guard let stamp = PosixFileStamp.of(path) else { return }
             lock.withLock {
                 if entries.count >= 16 { entries.removeAll(keepingCapacity: true) }
                 entries[path] = CacheEntry(stamp: stamp, snapshot: snapshot)

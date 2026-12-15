@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import datetime as dt
 import io
 import json
@@ -14,6 +15,76 @@ import menu_backend as menu
 
 
 class MenuTests(unittest.TestCase):
+    def test_imported_account_displays_its_reported_tier_and_waits_for_missing_info(self):
+        cases = [
+            ('free', 'free', 'Free', 'Free'),
+            ('ultra', 'ULTRA', 'Ultra', 'Ultra'),
+            ('ultra', 'unknown', 'Ultra', 'Ultra'),
+            ('plus', 'prolite', 'Plus', 'Pro Lite'),
+            ('plus', 'new-tier', 'Plus', 'New Tier'),
+            ('edu_pro', 'edu_pro', 'Edu Pro', 'Edu Pro'),
+            (None, None, '套餐待确认', '套餐待确认'),
+        ]
+        for claimed, reported, on_import, after_refresh in cases:
+            with self.subTest(claimed=claimed, reported=reported), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'config').mkdir()
+                def authorize(*args, **kwargs):
+                    home = Path(kwargs['env']['CODEX_HOME'])
+                    claims = {'email': 'import@example.invalid', 'https://api.openai.com/auth': {
+                        'chatgpt_plan_type': claimed, 'chatgpt_subscription_active_until': '2099-01-01T00:00:00Z'}}
+                    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=')
+                    (home / 'auth.json').write_text(json.dumps({'tokens': {
+                        'id_token': f'x.{payload}.x', 'account_id': 'fixture', 'access_token': 'a', 'refresh_token': 'r'}}))
+                    return Mock(returncode=0)
+
+                with patch.object(menu.wake, 'ROOT', root), patch.object(menu.wake, 'config', return_value={}), \
+                        patch.object(menu.wake, 'binary', return_value='/fixture'), \
+                        patch.object(menu.subprocess, 'run', side_effect=authorize):
+                    menu.add_account()
+                    account, = menu.authorized_accounts()
+                    self.assertEqual(menu._account_card(account, '', True, Mock())[0]['plan'], on_import)
+                    with patch.object(menu.quota, 'request', return_value={'rateLimits': {'planType': reported}}):
+                        menu.quota.refresh_account({}, account, force=True)
+                    card, _ = menu._account_card(account, '', True, Mock())
+                    self.assertEqual(card['plan'], after_refresh)
+                    self.assertEqual(card['quota']['windows'], [])
+
+    def test_subscription_card_and_switch_use_the_same_account_quota(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(menu.wake, 'ROOT', Path(directory)):
+            home = Path(directory)
+            account = {'name': 'personal', 'codex_home': directory}
+            claims = {'exp': 1, 'https://api.openai.com/auth': {
+                'chatgpt_plan_type': 'plus', 'chatgpt_subscription_active_until': '2025-01-01T12:00:00+04:00'}}
+            payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=')
+            data = {'tokens': {'id_token': f'x.{payload}.x', 'access_token': 'fixture', 'account_id': 'fixture'}}
+            (home / 'auth.json').write_text(json.dumps(data))
+            info = menu.account_info(account)
+            expiry = dt.datetime(2025, 1, 1, 8, tzinfo=dt.timezone.utc).timestamp()
+            self.assertEqual(info['subscriptionActiveUntil'], expiry)
+            resets = Mock()
+
+            def card():
+                return menu._account_card(account, '', False, resets)[0]
+
+            # An expired JWT and a subscription reaching its renewal date are independent.
+            with patch.object(menu.quota.time, 'time', return_value=expiry - 1):
+                self.assertEqual(card()['plan'], 'Plus')
+            with patch.object(menu.quota.time, 'time', return_value=expiry):
+                self.assertEqual(card()['plan'], '套餐待确认')
+                self.assertEqual(card()['quota']['windows'], [])
+                self.assertIsNone(menu.token_login(data, info, account)['chatgptPlanType'])
+
+            response = {'accountId': 'fixture', 'rateLimits': {'planType': 'free', 'primary': {
+                'windowDurationMins': 43200, 'usedPercent': 9}}}
+            with patch.object(menu.quota, 'request', return_value=response):
+                menu.quota.refresh_account({}, account, force=True)
+            refreshed = card()
+            self.assertEqual(refreshed['plan'], 'Free')
+            self.assertEqual([(w['minutes'], w['remainingPercent']) for w in refreshed['quota']['windows']],
+                             [(43200, 91)])
+            self.assertEqual(menu.token_login(data, info, account)['chatgptPlanType'], 'free')
+
     def test_identity_displays_only_email(self):
         with tempfile.TemporaryDirectory() as directory:
             payload = base64.urlsafe_b64encode(json.dumps({'email': 'test@example.com'}).encode()).decode().rstrip('=')
@@ -381,6 +452,19 @@ class SwitchTests(unittest.TestCase):
                 return_value={'accounts': self.accounts}), patch.object(menu, 'authorized_accounts', return_value=[]):
             return menu.switch_account(name, self.default, client, reapply=reapply)
 
+    def test_malformed_identity_never_falls_back_to_a_partial_match(self):
+        self.authorize(self.default, 'b@example.com', 'id-b')
+        original = (self.default / 'auth.json').read_bytes()
+        for email, account_id in ((['a'], 'id-a'), (False, 'id-a'), ('a@example.com', {'id': 'a'}),
+                                  ('a@example.com', 12), (' ', 'id-a')):
+            with self.subTest(email=email, account_id=account_id):
+                self.authorize(self.root / 'a', email, account_id)
+                self.assertIsNone(menu.account_info(self.accounts[0])['accountId'])
+                self.assertEqual(menu.current_account(self.accounts, self.default)['currentName'], 'b')
+                with self.assertRaisesRegex(menu.SwitchError, '重新授权'):
+                    self.switch('a')
+                self.assertEqual((self.default / 'auth.json').read_bytes(), original)
+
     def test_live_switch_verifies_server_before_updating_default(self):
         self.authorize(self.default, 'b@example.com', 'id-b')
         client = Mock()
@@ -735,6 +819,57 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(self.switch('a')['currentName'], 'a')
         self.assertFalse((self.root / '.local/backups/default-auth-before-switch.json').exists())
 
+    def test_offline_switch_rejects_invalid_expired_and_rejected_logins_before_writing(self):
+        self.authorize(self.default, 'b@example.com', 'id-b')
+        old = (self.default / 'auth.json').read_bytes()
+        path = self.root / 'a/auth.json'
+        original = path.read_bytes()
+        data = json.loads(original)
+        with patch.object(menu.quota, 'request') as renew:
+            for token in ('malformed', 'x.e30.x', 'x.eyJleHAiOjF9.x'):
+                with self.subTest(token=token):
+                    data['tokens']['access_token'] = token
+                    path.write_text(json.dumps(data))
+                    with self.assertRaisesRegex(menu.SwitchError, '重新授权'):
+                        self.switch('a')
+                    self.assertEqual((self.default / 'auth.json').read_bytes(), old)
+            renew.assert_called_once()
+            path.write_bytes(original)
+            with patch.object(menu.quota, 'read_cache', return_value={'authRequired': True}), \
+                    self.assertRaisesRegex(menu.SwitchError, '重新授权'):
+                self.switch('a')
+            self.assertEqual((self.default / 'auth.json').read_bytes(), old)
+            self.assertFalse((self.root / '.local/backups/default-auth-before-switch.json').exists())
+
+    def test_switch_waits_for_quota_and_rereads_rotated_token_before_taking_switch_lock(self):
+        path = self.root / 'a/auth.json'
+        fresh = path.read_bytes()
+        data = json.loads(fresh)
+        data['tokens']['access_token'] = 'x.eyJleHAiOjF9.x'
+        path.write_text(json.dumps(data))
+        client = Mock()
+        client.identity.return_value = menu.account_info(self.accounts[0])
+        with patch.object(menu.wake, 'ROOT', self.root), contextlib.ExitStack() as holder:
+            holder.enter_context(menu.locked(menu.quota.cache_path(self.accounts[0]).with_suffix('.lock')))
+            def release(_):
+                # A renewal also needs this lock, so the queue must not hold it.
+                with menu.locked(self.root / '.local/state/switch.lock'):
+                    path.write_bytes(fresh)
+                holder.close()
+            with patch.object(menu.clock, 'sleep', side_effect=release) as wait, patch.object(menu.quota, 'request') as renew:
+                self.assertEqual(self.switch('a', client)['currentName'], 'a')
+            wait.assert_called_once()
+            renew.assert_not_called()
+            self.assertEqual((self.default / 'auth.json').read_bytes(), fresh)
+
+    def test_timed_out_login_checks_server_identity_without_repeating_login(self):
+        client = Mock()
+        client.call.side_effect = TimeoutError()
+        client.identity.return_value = menu.account_info(self.accounts[0])
+        self.assertEqual(self.switch('a', client)['currentName'], 'a')
+        client.call.assert_called_once()
+        self.assertEqual((self.default / 'auth.json').read_bytes(), (self.root / 'a/auth.json').read_bytes())
+
     def test_unknown_or_invalid_login_leaves_default_unchanged(self):
         self.authorize(self.default, 'b@example.com', 'id-b')
         old = (self.default / 'auth.json').read_bytes()
@@ -847,6 +982,27 @@ class TodayStatusTests(unittest.TestCase):
 
 
 class AccountRemovalAndMultiAccountTests(unittest.TestCase):
+    def test_unverified_live_account_or_damaged_default_blocks_removal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / '.local/accounts/a'
+            home.mkdir(parents=True)
+            CurrentAccountTests.authorize(self, home, 'a@example.invalid', 'a')
+            accounts = [{'name': 'a', 'codex_home': str(home)}, {'name': 'b', 'codex_home': str(root / 'b')}]
+            (root / 'config').mkdir()
+            config = root / 'config/local.json'
+            config.write_text(json.dumps({'accounts': accounts}))
+            (root / '.codex').mkdir()
+            (root / '.codex/auth.json').write_text('invalid')
+            with patch.object(menu.wake, 'ROOT', root), patch.object(Path, 'home', return_value=root), \
+                    patch.object(menu.wake, 'config', return_value={'accounts': accounts}), \
+                    patch.object(menu.live_session, 'identity', side_effect=[TimeoutError(), None]):
+                for _ in range(2):
+                    with self.assertRaisesRegex(ValueError, '无法确认 Codex 当前账户'):
+                        menu.remove_account('a')
+                    self.assertTrue((home / 'auth.json').exists())
+                    self.assertEqual(json.loads(config.read_text())['accounts'], accounts)
+
     def test_three_plus_chatgpt_accounts_and_removal(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

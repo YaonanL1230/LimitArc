@@ -11,15 +11,15 @@ import threading
 import time
 
 import codex_routing
+import wake
 from app_version import VERSION
+from codex_auth import identity_field
 from runtime import file_stamp
 
 _IDENTITY_LOCK = threading.Lock()
 _REUSE_CLIENTS = False
 _CLIENT_POOL = {}
 _ROUTING_CACHE = {}
-_IDENTITY_CACHE = {}
-_IDENTITY_TTL_SECONDS = 1.5
 
 
 def socket_path(home=None):
@@ -185,9 +185,18 @@ class Client:
 
     def identity(self):
         result = self.call('account/read', {'refreshToken': False})
-        account = result.get('account') or {}
-        routing = result.get('workspaceRouting') or {}
-        return {'email': account.get('email'), 'accountId': routing.get('chatgptAccountId'),
+        if not isinstance(result, dict) or 'account' not in result:
+            raise ValueError('无法确认 Codex 账户身份。')
+        account = result['account']
+        if account is None:
+            return {'email': None, 'accountId': None, 'plan': '', 'authType': None}
+        routing = result.get('workspaceRouting')
+        if routing is None:
+            routing = {}
+        if not isinstance(account, dict) or not account or not isinstance(routing, dict):
+            raise ValueError('无法确认 Codex 账户身份。')
+        return {'email': identity_field(account.get('email')),
+                'accountId': identity_field(routing.get('chatgptAccountId')),
                 'plan': account.get('planType', ''), 'authType': account.get('type')}
 
     def has_active_thread(self):
@@ -210,26 +219,29 @@ _ORIG_CLIENT = Client
 _ORIG_ROUTING_READ = codex_routing.read
 
 
-def enable_identity_cache(enabled=True):
+def _close_quietly(client):
+    try:
+        client.close()
+    except OSError:
+        pass
+
+
+def enable_client_reuse(enabled=True):
     global _REUSE_CLIENTS
     with _IDENTITY_LOCK:
         _REUSE_CLIENTS = bool(enabled)
         if not enabled:
             for client, _ in _CLIENT_POOL.values():
-                try:
-                    client.close()
-                except OSError:
-                    pass
+                _close_quietly(client)
             _CLIENT_POOL.clear()
             _ROUTING_CACHE.clear()
-            _IDENTITY_CACHE.clear()
 
 
 def close_cached_clients():
-    enable_identity_cache(False)
+    enable_client_reuse(False)
 
 
-def _read_identity_on_client(client, home, home_str, sock_stamp, config_stamp, use_routing_cache):
+def _read_identity_on_client(client, home_str, sock_stamp, config_stamp, use_routing_cache):
     if config_stamp is not None:
         routing = None
         if use_routing_cache:
@@ -241,38 +253,26 @@ def _read_identity_on_client(client, home, home_str, sock_stamp, config_stamp, u
             if use_routing_cache:
                 _ROUTING_CACHE[home_str] = ((sock_stamp, config_stamp), routing)
         if not routing['official']:
-            return {'officialProvider': False, 'provider': routing['provider'],
-                    'connectionName': codex_routing.connection_name(routing)}
+            return codex_routing.api_identity(routing, wake.ROOT)
     return client.identity()
 
 
 def identity(home=None):
     home = home or Path.home() / '.codex'
-    sock = socket_path(home)
-    sock_stamp = file_stamp(sock)
+    sock_stamp = file_stamp(socket_path(home))
     if sock_stamp is None:
         return None
-    can_cache = (
-        _REUSE_CLIENTS and Client is _ORIG_CLIENT and codex_routing.read is _ORIG_ROUTING_READ
-    )
+    can_cache = _REUSE_CLIENTS and Client is _ORIG_CLIENT and codex_routing.read is _ORIG_ROUTING_READ
     if not can_cache:
         with Client(home, timeout=2) as client:
-            if (home / 'config.toml').exists():
-                routing = codex_routing.read(client.call)
-                if not routing['official']:
-                    return {'officialProvider': False, 'provider': routing['provider'],
-                            'connectionName': codex_routing.connection_name(routing)}
-            return client.identity()
+            cfg_stamp = True if (home / 'config.toml').exists() else None
+            return _read_identity_on_client(client, str(home), sock_stamp, cfg_stamp, False)
 
     home_str = str(home)
     config_stamp = file_stamp(home / 'config.toml')
-    auth_stamp = file_stamp(home / 'auth.json')
-    state_key = (sock_stamp, config_stamp, auth_stamp)
-    now_mono = time.monotonic()
+    # A shared server can change users without touching the socket or default login.
+    # Reuse the connection, but ask it for the current identity on every read.
     with _IDENTITY_LOCK:
-        cached = _IDENTITY_CACHE.get(home_str)
-        if cached is not None and cached[0] == state_key and now_mono < cached[1]:
-            return dict(cached[2])
         entry = _CLIENT_POOL.get(home_str)
         client = None
         if entry is not None:
@@ -285,32 +285,18 @@ def identity(home=None):
                     readable = [pooled.socket]
                 if not readable and not getattr(pooled, '_buf', None):
                     client = pooled
-                else:
-                    try:
-                        pooled.close()
-                    except OSError:
-                        pass
-                    _CLIENT_POOL.pop(home_str, None)
-            else:
-                try:
-                    pooled.close()
-                except OSError:
-                    pass
+            if client is None:
+                _close_quietly(pooled)
                 _CLIENT_POOL.pop(home_str, None)
         for attempt in range(2):
             if client is None:
                 client = Client(home, timeout=2)
                 _CLIENT_POOL[home_str] = (client, sock_stamp)
             try:
-                result = _read_identity_on_client(client, home, home_str, sock_stamp, config_stamp, True)
-                _IDENTITY_CACHE[home_str] = (state_key, time.monotonic() + _IDENTITY_TTL_SECONDS, dict(result))
-                return result
+                return _read_identity_on_client(client, home_str, sock_stamp, config_stamp, True)
             except (OSError, ValueError, KeyError, TimeoutError):
                 _CLIENT_POOL.pop(home_str, None)
-                try:
-                    client.close()
-                except OSError:
-                    pass
+                _close_quietly(client)
                 client = None
                 if attempt == 1:
                     raise

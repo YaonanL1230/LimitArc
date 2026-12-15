@@ -1,13 +1,37 @@
 import AppKit
 import SwiftUI
 
+struct APIConnectionPreview: Decodable {
+    enum TaskStatus: String, Decodable { case idle, active, unknown }
+    let url: String
+    let replacing: Bool
+    let revision: String
+    let taskStatus: TaskStatus
+
+    var needsTaskConfirmation: Bool { taskStatus != .idle }
+
+    var warning: String? {
+        var notes: [String] = []
+        if replacing { notes.append("该地址已有连接，原密钥将被替换。") }
+        switch taskStatus {
+        case .active: notes.append("Codex 正在执行任务，更改连接可能影响当前任务。")
+        case .unknown: notes.append("暂时无法确认 Codex 是否正在执行任务。")
+        case .idle: break
+        }
+        return notes.isEmpty ? nil : ([url] + notes).joined(separator: "\n\n")
+    }
+}
+
 enum AntigravityClientLauncher {
-    static func desktopApplicationURL() -> URL? {
-        let candidates = [
+    private static var desktopCandidateURLs: [URL] {
+        [
             URL(fileURLWithPath: "/Applications/Antigravity.app"),
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Antigravity.app"),
         ]
-        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    static func desktopApplicationURL() -> URL? {
+        desktopCandidateURLs.first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     @MainActor
@@ -18,12 +42,12 @@ enum AntigravityClientLauncher {
         return (try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration)) != nil
     }
 
-    static func continueCLIInTerminal() -> Bool {
+    static func runCLIInTerminal(command: String) -> Bool {
         guard AntigravityQuotaCLI.findExecutable() != nil else { return false }
         let scriptSource = """
         tell application "Terminal"
             activate
-            do script "agy -c"
+            do script "\(command)"
         end tell
         """
         var error: NSDictionary?
@@ -32,31 +56,14 @@ enum AntigravityClientLauncher {
         return error == nil
     }
 
-    static func launchOfficialCLIInTerminal() -> Bool {
-        guard AntigravityQuotaCLI.findExecutable() != nil else { return false }
-        let scriptSource = """
-        tell application "Terminal"
-            activate
-            do script "agy"
-        end tell
-        """
-        var error: NSDictionary?
-        guard let script = NSAppleScript(source: scriptSource) else { return false }
-        _ = script.executeAndReturnError(&error)
-        return error == nil
-    }
+    static func continueCLIInTerminal() -> Bool { runCLIInTerminal(command: "agy -c") }
+    static func launchOfficialCLIInTerminal() -> Bool { runCLIInTerminal(command: "agy") }
 
     static func runningDesktopApplications() -> [NSRunningApplication] {
-        let targets = [
-            URL(fileURLWithPath: "/Applications/Antigravity.app").resolvingSymlinksInPath().path,
-            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Antigravity.app")
-                .resolvingSymlinksInPath().path,
-        ]
+        let targets = desktopCandidateURLs.map { $0.resolvingSymlinksInPath().path }
         return NSWorkspace.shared.runningApplications.filter { app in
             guard !app.isTerminated else { return false }
-            if let bundlePath = app.bundleURL?.resolvingSymlinksInPath().path, targets.contains(bundlePath) {
-                return true
-            }
+            if let bundlePath = app.bundleURL?.resolvingSymlinksInPath().path, targets.contains(bundlePath) { return true }
             return app.bundleIdentifier?.lowercased().contains("antigravity") == true && app.localizedName == "Antigravity"
         }
     }
@@ -129,55 +136,53 @@ struct AntigravityDesktopSwitchHooks {
 }
 
 extension MenuApp {
-    func toggleAntigravityAccountWake(enabled: Bool) {
-        let accountID = AntigravityQuotaSnapshot.currentAccountID
+    private func mutateAntigravityWake(busyKey: String, action: String, arguments: [String] = [],
+                                       successFeedback: String, failureFeedback: String? = nil,
+                                       errorTitle: String, fallbackError: String = "请重新打开面板后重试。",
+                                       refreshAfter: Bool = false) {
         guard updatingAgyWakeKey == nil, !agyActionBusy else { return }
-        updatingAgyWakeKey = accountID
-        publishPopover()
-        syncAccountManagerModel()
-        backend("agy-wake-toggle", arguments: ["--account-id", accountID, enabled ? "--enable" : "--disable"]) { code, output in
+        updatingAgyWakeKey = busyKey
+        syncUI()
+        backend(action, arguments: arguments) { code, output in
             self.updatingAgyWakeKey = nil
             if code == 0, let data = output.data(using: .utf8),
                let updated = try? JSONDecoder().decode(AntigravityWakeSnapshot.self, from: data) {
                 self.snapshot.agyWake = updated
-                self.agyWakeFeedback = enabled ? "已保存：自动唤醒已开启" : "已保存：自动唤醒已关闭"
+                self.agyWakeFeedback = successFeedback
             } else {
-                self.agyWakeFeedback = "保存失败，已恢复原状态"
-                self.reportOperationIssue("Antigravity 自动唤醒未保存", details: output.isEmpty ? "请重新打开面板后重试。" : output)
+                if let failureFeedback { self.agyWakeFeedback = failureFeedback }
+                self.reportOperationIssue(errorTitle, details: output.isEmpty ? fallbackError : output)
             }
-            self.publishPopover()
-            self.syncAccountManagerModel()
-            self.refresh()
+            self.syncUI()
+            if refreshAfter { self.refresh() }
         }
+    }
+
+    func toggleAntigravityAccountWake(enabled: Bool) {
+        let accountID = AntigravityQuotaSnapshot.currentAccountID
+        mutateAntigravityWake(
+            busyKey: accountID, action: "agy-wake-toggle",
+            arguments: ["--account-id", accountID, enabled ? "--enable" : "--disable"],
+            successFeedback: enabled ? "已保存：自动唤醒已开启" : "已保存：自动唤醒已关闭",
+            failureFeedback: "保存失败，已恢复原状态", errorTitle: "Antigravity 自动唤醒未保存", refreshAfter: true
+        )
     }
 
     func toggleAntigravityPoolWake(pool: String, enabled: Bool) {
         let accountID = AntigravityQuotaSnapshot.currentAccountID
-        guard updatingAgyWakeKey == nil, !agyActionBusy else { return }
-        updatingAgyWakeKey = accountID + ":" + pool
-        publishPopover()
-        syncAccountManagerModel()
-        backend("agy-wake-toggle", arguments: ["--account-id", accountID, "--pool", pool, enabled ? "--enable" : "--disable"]) { code, output in
-            self.updatingAgyWakeKey = nil
-            if code == 0, let data = output.data(using: .utf8),
-               let updated = try? JSONDecoder().decode(AntigravityWakeSnapshot.self, from: data) {
-                self.snapshot.agyWake = updated
-                let poolTitle = pool == "gemini" ? "Gemini" : "Claude / GPT"
-                self.agyWakeFeedback = enabled ? "已开启 \(poolTitle) 定时唤醒" : "已关闭 \(poolTitle) 定时唤醒"
-            } else {
-                self.reportOperationIssue("模型池定时唤醒未保存", details: output.isEmpty ? "请重新打开面板后重试。" : output)
-            }
-            self.publishPopover()
-            self.syncAccountManagerModel()
-            self.refresh()
-        }
+        let poolTitle = pool == "gemini" ? "Gemini" : "Claude / GPT"
+        mutateAntigravityWake(
+            busyKey: "\(accountID):\(pool)", action: "agy-wake-toggle",
+            arguments: ["--account-id", accountID, "--pool", pool, enabled ? "--enable" : "--disable"],
+            successFeedback: enabled ? "已开启 \(poolTitle) 定时唤醒" : "已关闭 \(poolTitle) 定时唤醒",
+            errorTitle: "模型池定时唤醒未保存", refreshAfter: true
+        )
     }
 
     func updateCodexWakeModel(model: String?, effort: String?) {
         guard !updatingCodexWakeModel else { return }
         updatingCodexWakeModel = true
-        publishPopover()
-        syncAccountManagerModel()
+        syncUI()
         backend("codex-wake-model", arguments: ["--model=\(model ?? "")", "--effort=\(effort ?? "")"]) { code, output in
             self.updatingCodexWakeModel = false
             if code == 0, let data = output.data(using: .utf8),
@@ -188,46 +193,31 @@ extension MenuApp {
                 self.snapshot.effectiveCodexWakeReasoningEffort = updated.effectiveCodexWakeReasoningEffort
                 self.snapshot.recommendedCodexWakeModel = updated.recommendedCodexWakeModel
                 self.snapshot.recommendedCodexWakeReasoningEffort = updated.recommendedCodexWakeReasoningEffort
-                if let models = updated.codexWakeModels {
-                    self.snapshot.codexWakeModels = models
-                }
+                if let models = updated.codexWakeModels { self.snapshot.codexWakeModels = models }
             } else {
                 self.reportOperationIssue("Codex 唤醒模型未保存", details: output.isEmpty ? "请重新打开面板后重试。" : output)
             }
-            self.publishPopover()
-            self.syncAccountManagerModel()
+            self.syncUI()
         }
     }
 
     func setAntigravityWakeModel(pool: String, model: String?) {
         let accountID = AntigravityQuotaSnapshot.currentAccountID
-        guard updatingAgyWakeKey == nil, !agyActionBusy else { return }
-        updatingAgyWakeKey = "\(accountID):\(pool):model"
-        publishPopover()
-        syncAccountManagerModel()
-        backend("agy-wake-model", arguments: ["--account-id", accountID, "--pool", pool, "--model=\(model ?? "")"]) { code, output in
-            self.updatingAgyWakeKey = nil
-            if code == 0, let data = output.data(using: .utf8),
-               let updated = try? JSONDecoder().decode(AntigravityWakeSnapshot.self, from: data) {
-                self.snapshot.agyWake = updated
-                let poolTitle = pool == "gemini" ? "Gemini" : "Claude / GPT"
-                self.agyWakeFeedback = model?.isEmpty == false
-                    ? "已设置 \(poolTitle) 唤醒模型：\(model!)"
-                    : "已恢复 \(poolTitle) 默认最轻模型"
-            } else {
-                self.agyWakeFeedback = "模型保存失败，已恢复原状态"
-                self.reportOperationIssue("Antigravity 唤醒模型未保存", details: output.isEmpty ? "请重新打开面板后重试。" : output)
-            }
-            self.publishPopover()
-            self.syncAccountManagerModel()
-        }
+        let poolTitle = pool == "gemini" ? "Gemini" : "Claude / GPT"
+        let successFeedback = model?.isEmpty == false
+            ? "已设置 \(poolTitle) 唤醒模型：\(model!)" : "已恢复 \(poolTitle) 默认最轻模型"
+        mutateAntigravityWake(
+            busyKey: "\(accountID):\(pool):model", action: "agy-wake-model",
+            arguments: ["--account-id", accountID, "--pool", pool, "--model=\(model ?? "")"],
+            successFeedback: successFeedback, failureFeedback: "模型保存失败，已恢复原状态",
+            errorTitle: "Antigravity 唤醒模型未保存"
+        )
     }
 
     func refreshAntigravityWakeModels() {
         guard !refreshingAgyWakeModels, !agyActionBusy else { return }
         refreshingAgyWakeModels = true
-        publishPopover()
-        syncAccountManagerModel()
+        syncUI()
         backend("agy-wake-models") { code, output in
             self.refreshingAgyWakeModels = false
             if code == 0, let data = output.data(using: .utf8),
@@ -237,8 +227,7 @@ extension MenuApp {
             } else {
                 self.reportOperationIssue("无法刷新 Antigravity 模型列表", details: output.isEmpty ? "请确认 agy CLI 可用后重试。" : output)
             }
-            self.publishPopover()
-            self.syncAccountManagerModel()
+            self.syncUI()
         }
     }
 
@@ -280,18 +269,39 @@ extension MenuApp {
         agyManualRefreshPending = false
     }
 
+    private func showTransientAgyFeedback(_ message: String, duration: TimeInterval) {
+        agyFeedbackGeneration &+= 1
+        let token = agyFeedbackGeneration
+        agyFeedbackMessage = message
+        syncUI()
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
+            guard let self, self.agyFeedbackGeneration == token else { return }
+            self.agyFeedbackMessage = nil
+            self.syncUI()
+        }
+    }
+
+    @discardableResult
+    private func replaceActiveAntigravityContext(profile: AntigravityProfile, verifiedLoginRevision: String?) async -> AntigravityQuotaState {
+        await antigravityProvider.replaceActiveContext(
+            accountID: AntigravityQuotaSnapshot.currentAccountID,
+            profileID: profile.id,
+            cachedSnapshot: profile.lastQuotaSnapshot,
+            requestGuard: antigravityRequestGuard,
+            verifiedLoginRevision: verifiedLoginRevision
+        )
+    }
+
     func enrollCurrentAntigravity(fromManager: Bool = false) {
         guard let store = antigravityStore, !agyActionBusy, switchingAntigravityID == nil else { return }
         let quota = currentUsableAntigravitySnapshot
         agyActionStatus = "正在收录 Antigravity 登录…"
-        publishPopover()
-        syncAccountManagerModel()
+        syncUI()
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
                 self.agyActionStatus = nil
-                self.publishPopover()
-                self.syncAccountManagerModel()
+                self.syncUI()
                 self.scheduleAntigravityPollTimer()
             }
             do {
@@ -308,39 +318,20 @@ extension MenuApp {
                     )
                     return
                 }
-                self.antigravityProfiles = result.registry.profiles.map {
-                    $0.summary(isCurrent: $0.id == result.registry.activeProfileID)
-                }
-                let active = result.registry.profiles.first(where: { $0.id == result.registry.activeProfileID })
+                self.antigravityProfiles = result.registry.summaries
+                let active = result.registry.activeProfile
                 if let active {
                     self.invalidateAntigravityRefresh()
-                    self.antigravityState = await self.antigravityProvider.replaceActiveContext(
-                        accountID: AntigravityQuotaSnapshot.currentAccountID,
-                        profileID: active.id,
-                        cachedSnapshot: active.lastQuotaSnapshot,
-                        requestGuard: self.antigravityRequestGuard,
-                        verifiedLoginRevision: result.registry.activeLoginRevision
+                    self.antigravityState = await self.replaceActiveAntigravityContext(
+                        profile: active, verifiedLoginRevision: result.registry.activeLoginRevision
                     )
                     self.scheduleResetDisplay()
                     self.scheduleAntigravityPollTimer()
                 }
-                if result.enrolledNew {
-                    self.agyFeedbackMessage = active?.lastQuotaSnapshot == nil
-                        ? "已收录当前 Antigravity 账号，按 ⌘R 可刷新额度"
-                        : "已收录当前 Antigravity 账号"
-                } else {
-                    self.agyFeedbackMessage = "已关联当前 Antigravity 登录"
-                }
-                self.publishPopover()
-                self.syncAccountManagerModel()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-                    if self?.agyFeedbackMessage?.hasPrefix("已收录当前 Antigravity 账号") == true
-                        || self?.agyFeedbackMessage == "已关联当前 Antigravity 登录" {
-                        self?.agyFeedbackMessage = nil
-                        self?.publishPopover()
-                        self?.syncAccountManagerModel()
-                    }
-                }
+                let feedback = result.enrolledNew
+                    ? (active?.lastQuotaSnapshot == nil ? "已收录当前 Antigravity 账号，按 ⌘R 可刷新额度" : "已收录当前 Antigravity 账号")
+                    : "已关联当前 Antigravity 登录"
+                self.showTransientAgyFeedback(feedback, duration: 2.5)
             } catch {
                 self.showAccountError("无法收录 Antigravity 账号", details: error.localizedDescription, fromManager: fromManager)
             }
@@ -356,15 +347,13 @@ extension MenuApp {
         dismissPanel()
         let quota = currentUsableAntigravitySnapshot
         agyActionStatus = "正在读取当前 Antigravity 登录…"
-        publishPopover()
-        syncAccountManagerModel()
+        syncUI()
         agyEnrollTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
                 self.agyActionStatus = nil
                 self.agyEnrollTask = nil
-                self.publishPopover()
-                self.syncAccountManagerModel()
+                self.syncUI()
                 self.scheduleAntigravityPollTimer()
             }
             let beforeFingerprint: String?
@@ -376,9 +365,7 @@ extension MenuApp {
                     let res = try await store.performIO {
                         try store.syncCurrentFromKeychain(enrollIfMissing: true, currentQuota: quota)
                     }
-                    self.antigravityProfiles = res.registry.profiles.map {
-                        $0.summary(isCurrent: $0.id == res.registry.activeProfileID)
-                    }
+                    self.antigravityProfiles = res.registry.summaries
                 }
             } catch {
                 self.showAccountError("无法读取当前 Antigravity 登录", details: error.localizedDescription, fromManager: fromManager)
@@ -388,8 +375,7 @@ extension MenuApp {
 
             if AntigravityClientLauncher.launchOfficialCLIInTerminal() {
                 self.agyActionStatus = "请在终端中完成官方 agy 登录（若已登录请先 /logout）…"
-                self.publishPopover()
-                self.syncAccountManagerModel()
+                self.syncUI()
                 let deadline = Date().addingTimeInterval(600)
                 while Date() < deadline && !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(2))
@@ -397,31 +383,19 @@ extension MenuApp {
                     let current = try? await store.performIO { try store.currentFingerprint() }
                     if let current, current != beforeFingerprint {
                         do {
-                            let res = try await store.performIO {
-                                try store.syncCurrentFromKeychain(enrollIfMissing: true)
-                            }
-                            self.antigravityProfiles = res.registry.profiles.map {
-                                $0.summary(isCurrent: $0.id == res.registry.activeProfileID)
-                            }
-                            if let active = res.registry.profiles.first(where: { $0.id == res.registry.activeProfileID }) {
+                            let res = try await store.performIO { try store.syncCurrentFromKeychain(enrollIfMissing: true) }
+                            self.antigravityProfiles = res.registry.summaries
+                            if let active = res.registry.activeProfile {
                                 self.invalidateAntigravityRefresh()
-                                self.antigravityState = await self.antigravityProvider.replaceActiveContext(
-                                    accountID: AntigravityQuotaSnapshot.currentAccountID,
-                                    profileID: active.id,
-                                    cachedSnapshot: active.lastQuotaSnapshot,
-                                    requestGuard: self.antigravityRequestGuard,
-                                    verifiedLoginRevision: res.registry.activeLoginRevision
+                                self.antigravityState = await self.replaceActiveAntigravityContext(
+                                    profile: active, verifiedLoginRevision: res.registry.activeLoginRevision
                                 )
                             }
                             self.agyActionStatus = nil
-                            self.agyFeedbackMessage = res.enrolledNew ? "已收录新 Antigravity 账号，按 ⌘R 可刷新额度" : "已切换到已收录账号"
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-                                if self?.agyFeedbackMessage?.hasPrefix("已收录新") == true || self?.agyFeedbackMessage == "已切换到已收录账号" {
-                                    self?.agyFeedbackMessage = nil
-                                    self?.publishPopover()
-                                    self?.syncAccountManagerModel()
-                                }
-                            }
+                            self.showTransientAgyFeedback(
+                                res.enrolledNew ? "已收录新 Antigravity 账号，按 ⌘R 可刷新额度" : "已切换到已收录账号",
+                                duration: 4
+                            )
                         } catch {
                             self.agyActionStatus = nil
                             self.showAccountError("收录新账号失败", details: error.localizedDescription, fromManager: fromManager)
@@ -470,7 +444,7 @@ extension MenuApp {
     ) -> Task<Void, Never>? {
         guard let store = antigravityStore, !agyActionBusy, switchingAntigravityID == nil,
               let targetSummary = antigravityProfiles.first(where: { $0.id == id }),
-              !targetSummary.isCurrent else { return nil }
+              !targetSummary.isCurrentLogin(in: antigravityState) else { return nil }
 
         let runningURLs = hooks.runningDesktopBundleURLs()
         let desktopWasRunning = !runningURLs.isEmpty
@@ -494,16 +468,14 @@ extension MenuApp {
         agyActionStatus = desktopWasRunning
             ? "正在退出 Antigravity 桌面端…"
             : "正在切换到 \(targetSummary.effectiveTitle)…"
-        publishPopover()
-        syncAccountManagerModel()
+        syncUI()
 
         return Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
                 self.switchingAntigravityID = nil
                 self.agyActionStatus = nil
-                self.publishPopover()
-                self.syncAccountManagerModel()
+                self.syncUI()
                 self.scheduleAntigravityPollTimer()
             }
             if desktopWasRunning {
@@ -522,60 +494,42 @@ extension MenuApp {
                     return
                 }
                 self.agyActionStatus = "正在切换到 \(targetSummary.effectiveTitle)…"
-                self.publishPopover()
-                self.syncAccountManagerModel()
+                self.syncUI()
             }
             do {
                 let quota = self.currentUsableAntigravitySnapshot
                 await self.antigravityProvider.cancelRefreshAndWait()
                 let result = try await store.performIO { try store.switchToProfile(id: id, currentQuota: quota) }
-                self.antigravityProfiles = result.registry.profiles.map {
-                    $0.summary(isCurrent: $0.id == result.registry.activeProfileID)
-                }
-                let nextState = await self.antigravityProvider.replaceActiveContext(
-                    accountID: AntigravityQuotaSnapshot.currentAccountID,
-                    profileID: result.target.id,
-                    cachedSnapshot: result.target.lastQuotaSnapshot,
-                    requestGuard: self.antigravityRequestGuard,
-                    verifiedLoginRevision: result.registry.activeLoginRevision
+                self.antigravityProfiles = result.registry.summaries
+                self.antigravityState = await self.replaceActiveAntigravityContext(
+                    profile: result.target, verifiedLoginRevision: result.registry.activeLoginRevision
                 )
-                self.antigravityState = nextState
                 self.scheduleResetDisplay()
+                let title = result.target.effectiveTitle
+                let cliHint = cliWasRunning ? "请新开或重开 agy 会话后按 ⌘R" : "按 ⌘R 刷新额度"
+                let feedback: String
                 if shouldRelaunchDesktop {
                     self.agyActionStatus = "正在重启 Antigravity 桌面端…"
-                    self.publishPopover()
-                    self.syncAccountManagerModel()
+                    self.syncUI()
                     try? await Task.sleep(for: hooks.relaunchDelay)
                     let relaunched = await hooks.openDesktop(relaunchURL)
                     self.agyActionStatus = nil
                     if relaunched {
-                        if cliWasRunning {
-                            self.agyFeedbackMessage = "已切换到 \(result.target.effectiveTitle) 并重启桌面端；请新开或重开 agy 会话后按 ⌘R"
-                        } else {
-                            self.agyFeedbackMessage = "已切换到 \(result.target.effectiveTitle) 并重启桌面端；按 ⌘R 刷新额度"
-                        }
+                        feedback = "已切换到 \(title) 并重启桌面端；\(cliHint)"
                     } else {
-                        self.agyFeedbackMessage = "已切换到 \(result.target.effectiveTitle)；未能自动重启桌面端，请手动打开"
-                        hooks.reportError(
-                            self,
-                            "账号已切换，但无法重启 Antigravity 桌面端",
-                            "已切换到「\(result.target.effectiveTitle)」，请手动重新打开 Antigravity.app。",
-                            fromManager
-                        )
+                        feedback = "已切换到 \(title)；未能自动重启桌面端，请手动打开"
+                        hooks.reportError(self, "账号已切换，但无法重启 Antigravity 桌面端",
+                                          "已切换到「\(title)」，请手动重新打开 Antigravity.app。", fromManager)
                     }
                 } else {
                     self.agyActionStatus = nil
-                    if cliWasRunning {
-                        self.agyFeedbackMessage = "已切换到 \(result.target.effectiveTitle)；请新开或重开 agy 会话后按 ⌘R"
-                    } else {
-                        self.agyFeedbackMessage = "已切换到 \(result.target.effectiveTitle)；按 ⌘R 刷新额度"
-                    }
+                    feedback = "已切换到 \(title)；\(cliHint)"
                     if fromManager { self.restoreCallerWindow(fromManager: true) }
                 }
+                self.showTransientAgyFeedback(feedback, duration: 4)
                 if result.target.lastQuotaSnapshot?.cliIdentity == nil {
                     self.agyActionStatus = "正在核实 Antigravity 登录与额度…"
-                    self.publishPopover()
-                    self.syncAccountManagerModel()
+                    self.syncUI()
                     let profileID = result.target.id
                     let state = await self.antigravityProvider.establishSwitchedProfileQuota { revision in
                         store.verifiesSwitchedLogin(profileID: profileID, revision: revision)
@@ -587,13 +541,6 @@ extension MenuApp {
                         self.observeAntigravityNotifications(state.snapshot)
                     }
                     self.scheduleResetDisplay()
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-                    if self?.agyFeedbackMessage?.hasPrefix("已切换到 ") == true {
-                        self?.agyFeedbackMessage = nil
-                        self?.publishPopover()
-                        self?.syncAccountManagerModel()
-                    }
                 }
             } catch {
                 self.agyActionStatus = nil
@@ -619,9 +566,8 @@ extension MenuApp {
         }
         do {
             let registry = try store.renameProfile(id: id, displayName: newValue)
-            antigravityProfiles = registry.profiles.map { $0.summary(isCurrent: $0.id == registry.activeProfileID) }
-            publishPopover()
-            syncAccountManagerModel()
+            antigravityProfiles = registry.summaries
+            syncUI()
             restoreCallerWindow(fromManager: fromManager)
         } catch {
             showAccountError("显示名称未保存", details: error.localizedDescription, fromManager: fromManager)
@@ -645,12 +591,10 @@ extension MenuApp {
                                   fromManager: Bool = false) async {
         guard !agyActionBusy, let profile = antigravityProfiles.first(where: { $0.id == id }) else { return }
         agyActionStatus = "正在移除 Antigravity 账号…"
-        publishPopover()
-        syncAccountManagerModel()
+        syncUI()
         defer {
             agyActionStatus = nil
-            publishPopover()
-            syncAccountManagerModel()
+            syncUI()
             scheduleAntigravityPollTimer()
         }
         invalidateAntigravityRefresh()
@@ -664,7 +608,7 @@ extension MenuApp {
                 )
                 scheduleResetDisplay()
             }
-            antigravityProfiles = registry.profiles.map { $0.summary(isCurrent: $0.id == registry.activeProfileID) }
+            antigravityProfiles = registry.summaries
             restoreCallerWindow(fromManager: fromManager)
         } catch {
             showAccountError("无法移除 Antigravity 账号", details: error.localizedDescription, fromManager: fromManager)
@@ -676,8 +620,7 @@ extension MenuApp {
               antigravityState?.lastError == .providerRestricted else { return }
         let generation = agyGeneration
         agyActionStatus = "正在手动检查服务商限制…"
-        publishPopover()
-        syncAccountManagerModel()
+        syncUI()
         antigravityRefreshTask = Task { @MainActor [weak self, antigravityProvider] in
             guard let self else { return }
             defer {
@@ -685,8 +628,7 @@ extension MenuApp {
                     agyActionStatus = nil
                     antigravityRefreshTask = nil
                     scheduleAntigravityPollTimer()
-                    publishPopover()
-                    syncAccountManagerModel()
+                    syncUI()
                 }
             }
             var unverifiedLogin = await antigravityProvider.recoveryBlockedByUnverifiedLogin()
@@ -697,18 +639,11 @@ extension MenuApp {
                     guard synced.foundCredential, synced.registry != before else { return nil }
                     return (synced.registry, synced.switchedExternally)
                 }
-                if let relinked,
-                   let active = relinked.registry.profiles.first(where: { $0.id == relinked.registry.activeProfileID }) {
+                if let relinked, let active = relinked.registry.activeProfile {
                     guard generation == agyGeneration, !Task.isCancelled else { return }
-                    self.antigravityProfiles = relinked.registry.profiles.map {
-                        $0.summary(isCurrent: $0.id == relinked.registry.activeProfileID)
-                    }
-                    let nextState = await antigravityProvider.replaceActiveContext(
-                        accountID: AntigravityQuotaSnapshot.currentAccountID,
-                        profileID: active.id,
-                        cachedSnapshot: active.lastQuotaSnapshot,
-                        requestGuard: self.antigravityRequestGuard,
-                        verifiedLoginRevision: relinked.registry.activeLoginRevision
+                    self.antigravityProfiles = relinked.registry.summaries
+                    let nextState = await self.replaceActiveAntigravityContext(
+                        profile: active, verifiedLoginRevision: relinked.registry.activeLoginRevision
                     )
                     guard generation == agyGeneration, !Task.isCancelled else { return }
                     self.antigravityState = nextState
@@ -735,8 +670,7 @@ extension MenuApp {
             observeAntigravityPace(state.snapshot)
             observeAntigravityNotifications(state.snapshot)
             scheduleResetDisplay()
-            publishPopover()
-            syncAccountManagerModel()
+            syncUI()
             if state.lastError != nil {
                 let message = "未能确认额度访问已恢复。当前账号仍暂停自动请求。"
                 showAccountError("Antigravity 恢复检查未通过", details: message,
@@ -747,15 +681,16 @@ extension MenuApp {
 
     func refreshAntigravityQuota(force: Bool = false, cachedOnly: Bool = false) {
         if cachedOnly {
-            guard antigravityRefreshTask == nil else { return }
+            guard antigravityRefreshTask == nil, !agyActionBusy else { return }
+            let generation = agyGeneration
             Task { @MainActor [weak self, antigravityProvider] in
                 guard let self else { return }
                 let cached = await antigravityProvider.state()
+                guard generation == self.agyGeneration, !self.agyActionBusy, self.antigravityRefreshTask == nil else { return }
                 if cached != self.antigravityState {
                     self.antigravityState = cached
                     self.scheduleResetDisplay()
-                    self.publishPopover()
-                    self.syncAccountManagerModel()
+                    self.syncUI()
                 }
             }
             return
@@ -777,8 +712,7 @@ extension MenuApp {
                     antigravityReading = false
                     agyRefreshingAutomatically = false
                     antigravityRefreshTask = nil
-                    publishPopover()
-                    syncAccountManagerModel()
+                    syncUI()
                     if agyManualRefreshPending && !isAntigravityAutoPollSuspended {
                         agyManualRefreshPending = false
                         refreshAntigravityQuota(force: true)
@@ -792,7 +726,7 @@ extension MenuApp {
             }
             guard generation == agyGeneration, !Task.isCancelled else { return }
             if automatic && isAntigravityAutoPollSuspended { return }
-            if await antigravityProvider.shouldRefresh(force: force) {
+            if await antigravityProvider.shouldRefresh(force: force, interval: configuredAntigravityPollInterval) {
                 guard generation == agyGeneration, !Task.isCancelled else { return }
                 if automatic && isAntigravityAutoPollSuspended { return }
                 antigravityReading = true
@@ -800,7 +734,7 @@ extension MenuApp {
             }
             guard generation == agyGeneration, !Task.isCancelled else { return }
             if automatic && isAntigravityAutoPollSuspended { return }
-            let result = await antigravityProvider.refresh(force: force)
+            let result = await antigravityProvider.refresh(force: force, interval: configuredAntigravityPollInterval)
             guard generation == agyGeneration, !Task.isCancelled else { return }
             antigravityState = result
             if result.lastError == nil {
@@ -856,7 +790,9 @@ extension MenuApp {
             model.onSetLaunchAtLogin = { [weak self] enabled in self?.setLoginEnabled(enabled) }
             model.onSetPanelAppearance = { [weak self] mode in self?.setPanelAppearance(mode) }
             model.onSetPanelPalette = { [weak self] palette in self?.setPanelPalette(palette) }
+            model.onSetCodexPollSeconds = { [weak self] in self?.setCodexPollSeconds($0) }
             model.onSetAntigravityAutoPoll = { [weak self] enabled in self?.setAntigravityAutoPoll(enabled) }
+            model.onSetAntigravityPollMinutes = { [weak self] in self?.setAntigravityPollMinutes($0) }
 
             // Accounts & Connections
             model.onAddChatGPT = { [weak self] in self?.startAddChatGPTAccount(fromManager: true) }
@@ -927,11 +863,11 @@ extension MenuApp {
             model.onRunManualAntigravityWake = { [weak self] in self?.wakeNowAntigravity() }
 
             // Notifications & Diagnostics
-            model.onSetNotificationsEnabled = { [weak self] enabled in self?.setNotificationsEnabled(enabled) }
-            model.onSetNotifyLowQuota = { [weak self] enabled in self?.setNotifyLowQuota(enabled) }
-            model.onSetNotifyResetRecovery = { [weak self] enabled in self?.setNotifyResetRecovery(enabled) }
-            model.onSetNotifyWakeFailures = { [weak self] enabled in self?.setNotifyWakeFailures(enabled) }
-            model.onSetNotifyEmeraldOutage = { [weak self] enabled in self?.setNotifyEmeraldOutage(enabled) }
+            model.onSetNotificationsEnabled = { [weak self] in self?.updateNotificationSetting(\.enabled, $0) }
+            model.onSetNotifyLowQuota = { [weak self] in self?.updateNotificationSetting(\.lowQuota, $0) }
+            model.onSetNotifyResetRecovery = { [weak self] in self?.updateNotificationSetting(\.resetRecovery, $0) }
+            model.onSetNotifyWakeFailures = { [weak self] in self?.updateNotificationSetting(\.wakeFailures, $0) }
+            model.onSetNotifyEmeraldOutage = { [weak self] in self?.updateNotificationSetting(\.emeraldOutage, $0) }
             model.onShowCodexExecutionDetails = { [weak self] in self?.showLatestCodexExecution() }
             model.onShowAntigravityExecutionDetails = { [weak self] in self?.showLatestAntigravityExecution() }
             model.onShowCodexWakeRecords = { [weak self] in self?.readExecutionDetails(time: nil, records: true, service: .codex) }
@@ -969,8 +905,7 @@ extension MenuApp {
         guard let model = accountManagerModel, !model.isBusy,
               let neighbor = model.moveTarget(for: id, in: group, direction: direction),
               panelModel.swapAccounts(id, with: neighbor, in: group) else { return }
-        publishPopover()
-        syncAccountManagerModel()
+        syncUI()
     }
 
     func syncAccountManagerModel() {
@@ -985,14 +920,10 @@ extension MenuApp {
             let fallback = card.email.components(separatedBy: "@").first ?? card.name
             let title = (custom?.isEmpty == false ? custom : nil) ?? fallback
             let isCurrent = snapshot.currentIsAPI != true && snapshot.currentName == card.name
-            let windows = card.quota?.windows ?? []
-            let five = windows.first { $0.minutes == 300 }?.displayedPercent(updatedAt: card.quota?.updatedAt)
-            let week = windows.first { $0.minutes == 10080 }?.displayedPercent(updatedAt: card.quota?.updatedAt)
+            let quota = PopoverQuotaPair(codex: card.quota, now: Date())
             let quotaSummary: String
-            if let five, let week {
-                quotaSummary = String(format: "5h %.0f%% · 每周 %.0f%%", five, week)
-            } else if let five {
-                quotaSummary = String(format: "5h %.0f%%", five)
+            if !quota.reportedPeriods.isEmpty {
+                quotaSummary = quota.reportedSummary
             } else if let err = card.quota?.error, !err.isEmpty {
                 quotaSummary = "额度读取异常"
             } else {
@@ -1026,39 +957,45 @@ extension MenuApp {
         func agySummaryText(for snap: AntigravityQuotaSnapshot?, fallback: String, historical: Bool = false) -> String {
             guard let snap else { return fallback }
             let readingTime = historical ? snap.fetchedAt : now
-            let geminiPct = AntigravityPool.gemini.group(in: snap)?.primaryBucket("5h")?.displayedPercent(fetchedAt: snap.fetchedAt, now: readingTime)
-            let claudePct = AntigravityPool.claudeGPT.group(in: snap)?.primaryBucket("5h")?.displayedPercent(fetchedAt: snap.fetchedAt, now: readingTime)
-            var poolParts: [String] = []
-            if let geminiPct { poolParts.append(String(format: "Gemini 5h %.0f%%", geminiPct)) }
-            if let claudePct { poolParts.append(String(format: "Claude 5h %.0f%%", claudePct)) }
-            return poolParts.isEmpty ? fallback : poolParts.joined(separator: " · ")
+            let lines = snap.groups.compactMap { group -> String? in
+                let reading = PopoverQuotaPair(group: group, fetchedAt: snap.fetchedAt, now: readingTime)
+                guard !reading.reportedSummary.isEmpty else { return nil }
+                let title = AntigravityPool(groupName: group.name)?.title ?? group.name
+                return "\(title) \(reading.reportedSummary)"
+            }
+            return lines.isEmpty ? fallback : lines.joined(separator: "\n")
         }
         let activeAgySnap = antigravityState?.usableSnapshot
-        let unlinkedQuota = activeAgySnap?.isUnlinked == true
+        model.antigravityTier = AntigravityQuotaPresentation(state: antigravityState, isRefreshing: antigravityReading).subscriptionTierLabel
         if let snap = activeAgySnap {
             model.antigravityQuotaSummary = agySummaryText(for: snap, fallback: "当前会话只读监控中")
         } else {
             model.antigravityQuotaSummary = AntigravityQuotaPresentation(state: antigravityState, isRefreshing: antigravityReading).emptyListMessage
         }
         model.antigravityItems = panelModel.orderedAccounts(antigravityProfiles, by: \.id, in: .antigravity).map { profile in
+            let isCurrent = profile.isCurrentLogin(in: antigravityState)
             let summary: String
-            if profile.isCurrent, !unlinkedQuota, activeAgySnap?.hasQuotaReading == true {
+            if isCurrent, activeAgySnap?.hasQuotaReading == true {
                 summary = model.antigravityQuotaSummary
             } else if let snap = profile.lastQuotaSnapshot, snap.hasQuotaReading {
                 summary = agySummaryText(for: snap, fallback: "已缓存", historical: true) + " · 上次刷新 " + QuotaDisplayTime.compactTimestamp(snap.fetchedAt)
             } else {
-                summary = profile.isCurrent && !unlinkedQuota ? model.antigravityQuotaSummary : "暂无历史额度"
+                summary = isCurrent ? model.antigravityQuotaSummary : "暂无历史额度"
             }
             let blockedByActive = profile.isCurrent && antigravityProfiles.count > 1
+            let removalReason = isCurrent ? "当前正在使用此账号，请先切换到其他账号后再移除"
+                : "登录已变化，请先收录当前登录或切换到其他账号后再移除"
             return AccountManagerModel.AntigravityItem(
                 id: profile.id,
                 email: profile.email,
                 effectiveTitle: profile.effectiveTitle,
-                isCurrent: profile.isCurrent,
-                wakeEnabled: profile.isCurrent && model.antigravityWakeEnabled,
+                isCurrent: isCurrent,
+                wakeEnabled: isCurrent && model.antigravityWakeEnabled,
                 quotaSummary: summary,
+                tier: isCurrent ? model.antigravityTier :
+                    AntigravityQuotaPresentation.formattedTierLabel(profile.lastQuotaSnapshot?.subscriptionTier),
                 canRemove: !blockedByActive,
-                removeDisabledReason: blockedByActive ? "当前正在使用此账号，请先切换到其他账号后再移除" : nil
+                removeDisabledReason: blockedByActive ? removalReason : nil
             )
         }
 
@@ -1099,7 +1036,9 @@ extension MenuApp {
         model.updatingLogin = updatingLogin
         model.panelAppearance = panelAppearance
         model.panelPalette = panelModel.palette
+        model.codexPollSeconds = codexPollSeconds
         model.antigravityAutoPoll = !antigravityManualRefreshOnly
+        model.antigravityPollMinutes = antigravityPollMinutes
 
         // Desktop Card & Orb
         model.desktopCardHidden = desktopCard.isHidden
@@ -1218,21 +1157,16 @@ extension MenuApp {
         let name = NSTextField(string: connection.displayName ?? "")
         name.placeholderString = connection.defaultTitle
         name.setAccessibilityLabel("API 显示名称")
-        name.frame = NSRect(x: 0, y: 53, width: 324, height: 23)
         let address = NSTextField(string: connection.url ?? connection.host)
         address.isEditable = false
         address.isSelectable = true
         address.cell?.usesSingleLineMode = true
         address.setAccessibilityLabel("API 基础地址")
-        address.frame = NSRect(x: 0, y: 3, width: 324, height: 23)
-        let nameLabel = NSTextField(labelWithString: "显示名称（留空使用默认名称）")
-        nameLabel.frame = NSRect(x: 0, y: 78, width: 324, height: 17)
-        let addressLabel = NSTextField(labelWithString: "API 基础地址")
-        addressLabel.frame = NSRect(x: 0, y: 28, width: 324, height: 17)
-        let inputs = NSView(frame: NSRect(x: 0, y: 0, width: 324, height: 98))
-        [nameLabel, name, addressLabel, address].forEach { inputs.addSubview($0) }
         name.nextKeyView = address
-        alert.accessoryView = inputs
+        alert.accessoryView = AppBrand.formAccessoryView(width: 324, rows: [
+            ("显示名称（留空使用默认名称）", name, 23),
+            ("API 基础地址", address, 23),
+        ])
         alert.addButton(withTitle: "保存名称")
         alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
         alert.window.initialFirstResponder = name
@@ -1252,70 +1186,55 @@ extension MenuApp {
             }
             self.identityGeneration += 1
             self.updateAPIConnection(updated)
-            self.render()
-            self.syncAccountManagerModel()
+            self.syncUI(render: true)
             self.restoreCallerWindow(fromManager: fromManager)
         }
     }
 
-    func removeAPIConnection(_ name: String, fromManager: Bool = false) {
-        guard !authorizing, switchingAccount == nil, !updatingAccount,
-              let connection = snapshot.apiConnections?.first(where: { $0.name == name }) else { return }
-        guard confirmRemovalAlert(
-            title: "移除 API 连接“\(connection.title)”？",
-            informative: "将删除本地保存的连接地址和密钥文件；此操作不会修改远端服务商配置。"
-        ) else {
+    private func removeCodexConnection(name: String, action: String, confirmTitle: String, confirmMessage: String,
+                                       errorTitle: String, tracksAccountBusy: Bool, fromManager: Bool) {
+        guard !authorizing, switchingAccount == nil, !updatingAccount else { return }
+        guard confirmRemovalAlert(title: confirmTitle, informative: confirmMessage) else {
             restoreCallerWindow(fromManager: fromManager)
             return
         }
-        authorizing = true
+        if tracksAccountBusy { updatingAccount = true; updatingAccountName = name } else { authorizing = true }
         syncAccountManagerModel()
-        backend("api-remove", arguments: ["--account", name]) { code, output in
-            self.authorizing = false
+        backend(action, arguments: ["--account", name]) { code, output in
+            if tracksAccountBusy { self.updatingAccount = false; self.updatingAccountName = nil } else { self.authorizing = false }
             if code == 0, let data = output.data(using: .utf8),
                let updated = try? JSONDecoder().decode(Snapshot.self, from: data) {
                 self.identityGeneration += 1
+                if tracksAccountBusy { self.accountFeedback.removeValue(forKey: name) }
                 self.snapshot = updated
-                self.render()
-                self.syncAccountManagerModel()
+                self.syncUI(render: true)
                 self.restoreCallerWindow(fromManager: fromManager)
             } else {
                 self.syncAccountManagerModel()
-                self.showAccountError("无法移除 API 连接", details: output.isEmpty ? "请稍后重试。" : output, fromManager: fromManager)
+                self.showAccountError(errorTitle, details: output.isEmpty ? "请稍后重试。" : output, fromManager: fromManager)
             }
         }
     }
 
+    func removeAPIConnection(_ name: String, fromManager: Bool = false) {
+        guard let connection = snapshot.apiConnections?.first(where: { $0.name == name }) else { return }
+        removeCodexConnection(
+            name: name, action: "api-remove",
+            confirmTitle: "移除 API 连接“\(connection.title)”？",
+            confirmMessage: "将删除本地保存的连接地址和密钥文件；此操作不会修改远端服务商配置。",
+            errorTitle: "无法移除 API 连接", tracksAccountBusy: false, fromManager: fromManager
+        )
+    }
+
     func removeChatGPTAccount(_ name: String, fromManager: Bool = false) {
-        guard !authorizing, switchingAccount == nil, !updatingAccount,
-              let card = snapshot.cards.first(where: { $0.name == name }) else { return }
+        guard let card = snapshot.cards.first(where: { $0.name == name }) else { return }
         let label = card.displayName ?? card.email
-        guard confirmRemovalAlert(
-            title: "移除 ChatGPT 账号“\(label)”？",
-            informative: "\(card.email)\n将从 LimitArc 移除该独立登录配置、本地额度缓存及自动唤醒设置；不会影响已记录的历史统计或 OpenAI 账号本身。"
-        ) else {
-            restoreCallerWindow(fromManager: fromManager)
-            return
-        }
-        updatingAccount = true
-        updatingAccountName = name
-        syncAccountManagerModel()
-        backend("account-remove", arguments: ["--account", name]) { code, output in
-            self.updatingAccount = false
-            self.updatingAccountName = nil
-            if code == 0, let data = output.data(using: .utf8),
-               let updated = try? JSONDecoder().decode(Snapshot.self, from: data) {
-                self.identityGeneration += 1
-                self.accountFeedback.removeValue(forKey: name)
-                self.snapshot = updated
-                self.render()
-                self.syncAccountManagerModel()
-                self.restoreCallerWindow(fromManager: fromManager)
-            } else {
-                self.syncAccountManagerModel()
-                self.showAccountError("无法移除 ChatGPT 账号", details: output.isEmpty ? "请稍后重试。" : output, fromManager: fromManager)
-            }
-        }
+        removeCodexConnection(
+            name: name, action: "account-remove",
+            confirmTitle: "移除 ChatGPT 账号“\(label)”？",
+            confirmMessage: "\(card.email)\n将从 LimitArc 移除该独立登录配置、本地额度缓存及自动唤醒设置；不会影响已记录的历史统计或 OpenAI 账号本身。",
+            errorTitle: "无法移除 ChatGPT 账号", tracksAccountBusy: true, fromManager: fromManager
+        )
     }
 
     private func updateAPIConnection(_ connection: APIConnection) {
@@ -1345,8 +1264,7 @@ extension MenuApp {
             }
             self.identityGeneration += 1
             self.updateAPIConnection(updated)
-            self.render()
-            self.syncAccountManagerModel()
+            self.syncUI(render: true)
         }
     }
 
@@ -1383,8 +1301,7 @@ extension MenuApp {
             accessibilityLabel: "自定义用户名"
         ) else { restoreCallerWindow(fromManager: fromManager); return }
         renamingAccount = name
-        render()
-        syncAccountManagerModel()
+        syncUI(render: true)
         backend("account-rename", arguments: ["--account", name, "--display-name=" + newValue]) { code, output in
             self.renamingAccount = nil
             if code == 0, let data = output.data(using: .utf8),
@@ -1397,8 +1314,7 @@ extension MenuApp {
                 failure.informativeText = code == 0 ? "无法确认保存结果，请重新打开面板。" : output
                 failure.runModal()
             }
-            self.render()
-            self.syncAccountManagerModel()
+            self.syncUI(render: true)
             self.restoreCallerWindow(fromManager: fromManager)
         }
     }
@@ -1415,8 +1331,7 @@ extension MenuApp {
         let wasAPI = snapshot.currentIsAPI == true
         identityGeneration += 1
         message = ""
-        render()
-        syncAccountManagerModel()
+        syncUI(render: true)
         loginBridge.select(name, root: root, python: python, reapply: intent == .reapplyConfiguration, confirmed: confirmed) { code, output in
             self.switchingAccount = nil
             self.identityGeneration += 1
@@ -1426,14 +1341,15 @@ extension MenuApp {
                 let alert = AppBrand.alert()
                 alert.alertStyle = .warning
                 alert.messageText = "Codex 正在执行任务"
-                alert.informativeText = "切换连接可能影响当前任务。你可以等任务结束后再切换。"
-                alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+                alert.informativeText = intent == .saveAndSwitch
+                    ? "API 连接和密钥已保存。刚检测到新任务，现在切换可能影响当前任务。"
+                    : "切换连接可能影响当前任务。你可以等任务结束后再切换。"
+                alert.addButton(withTitle: intent == .saveAndSwitch ? "仅保存，暂不切换" : "取消").keyEquivalent = "\u{1b}"
                 alert.addButton(withTitle: "仍然切换")
                 if alert.runModal() == .alertSecondButtonReturn {
                     self.switchAccount(name, intent: intent, confirmed: true, fromManager: fromManager)
                 } else {
-                    self.render()
-                    self.syncAccountManagerModel()
+                    self.syncUI(render: true)
                     self.restoreCallerWindow(fromManager: fromManager)
                 }
                 return
@@ -1457,14 +1373,17 @@ extension MenuApp {
                     }
                 }
             } else {
-                let title = intent == .reapplyConfiguration ? "API 配置未重新应用" : "账号切换未完成"
+                let title: String
+                switch intent {
+                case .reapplyConfiguration: title = "API 配置未重新应用"
+                case .saveAndSwitch: title = "API 连接已保存，切换未完成"
+                case .switchConnection: title = "账号切换未完成"
+                }
                 let details = code == 0 ? "无法确认切换结果，请刷新账户。" : output
                 self.connectionSwitchError = details
                 self.showAccountError(title, details: details, fromManager: fromManager)
             }
-            self.render()
-            self.syncAccountManagerModel()
-            self.refresh()
+            self.syncUI(render: true)
             self.refreshQuota(currentOnly: true)
         }
     }
@@ -1474,19 +1393,19 @@ extension MenuApp {
         guard !authorizing, switchingAccount == nil else { return }
         dismissPanel()
         authorizing = true
-        render()
-        syncAccountManagerModel()
+        syncUI(render: true)
         backend("add") { code, output in
             self.authorizing = false
             if code != 0 {
                 self.showAccountError("无法添加 ChatGPT 账号", details: output, fromManager: fromManager)
             }
-            self.render()
-            self.syncAccountManagerModel()
-            self.refresh()
+            self.syncUI(render: true)
             if code == 0 {
+                self.identityGeneration += 1
                 self.refreshQuota(force: true)
                 self.restoreCallerWindow(fromManager: fromManager)
+            } else {
+                self.refresh()
             }
         }
     }
@@ -1504,20 +1423,11 @@ extension MenuApp {
         let name = NSTextField(string: "")
         name.placeholderString = "例如团队 API"
         name.setAccessibilityLabel("API 显示名称（可选）")
-        let inputs = NSView(frame: NSRect(x: 0, y: 0, width: 304, height: 148))
-        let urlLabel = NSTextField(labelWithString: "API 地址")
-        urlLabel.frame = NSRect(x: 0, y: 128, width: 304, height: 17)
-        url.frame = NSRect(x: 0, y: 103, width: 304, height: 23)
-        let keyLabel = NSTextField(labelWithString: "API 密钥")
-        keyLabel.frame = NSRect(x: 0, y: 78, width: 304, height: 17)
-        key.frame = NSRect(x: 0, y: 53, width: 304, height: 23)
-        let nameLabel = NSTextField(labelWithString: "显示名称（可选）")
-        nameLabel.frame = NSRect(x: 0, y: 28, width: 304, height: 17)
-        name.frame = NSRect(x: 0, y: 3, width: 304, height: 23)
-        [urlLabel, url, keyLabel, key, nameLabel, name].forEach { inputs.addSubview($0) }
         url.nextKeyView = key
         key.nextKeyView = name
-        alert.accessoryView = inputs
+        alert.accessoryView = AppBrand.formAccessoryView(width: 304, rows: [
+            ("API 地址", url, 23), ("API 密钥", key, 23), ("显示名称（可选）", name, 23),
+        ])
         alert.addButton(withTitle: "保存并切换")
         alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
         alert.window.initialFirstResponder = url
@@ -1538,18 +1448,44 @@ extension MenuApp {
             return
         }
         authorizing = true
-        render()
-        syncAccountManagerModel()
-        backend("api-add", input: input) { code, output in
+        syncUI(render: true)
+        backend("api-preview", input: input) { code, output in
+            guard code == 0, let preview = try? JSONDecoder().decode(APIConnectionPreview.self, from: Data(output.utf8)) else {
+                self.authorizing = false
+                self.syncUI(render: true)
+                self.showAccountError("无法检查 API 连接", details: code == 0 ? "请重新检查连接。" : output, fromManager: fromManager)
+                return
+            }
+            if let warning = preview.warning {
+                let alert = AppBrand.alert()
+                alert.alertStyle = .warning
+                alert.messageText = preview.replacing ? "替换已保存的 API 密钥并切换？" : "现在保存并切换 API 连接？"
+                alert.informativeText = warning
+                alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+                alert.addButton(withTitle: preview.replacing ? "替换并切换" : "保存并切换")
+                guard alert.runModal() == .alertSecondButtonReturn else {
+                    self.authorizing = false
+                    self.syncUI(render: true)
+                    self.restoreCallerWindow(fromManager: fromManager)
+                    return
+                }
+            }
+            self.saveAPIConnection(input, preview: preview, fromManager: fromManager)
+        }
+    }
+
+    private func saveAPIConnection(_ input: Data, preview: APIConnectionPreview, fromManager: Bool) {
+        let confirmed = preview.needsTaskConfirmation
+        let arguments = ["--token", preview.revision] + (confirmed ? ["--tasks-confirmed"] : [])
+        backend("api-add", arguments: arguments, input: input) { code, output in
             self.authorizing = false
             guard code == 0, let connection = try? JSONDecoder().decode(APIConnection.self, from: Data(output.utf8)) else {
                 self.showAccountError("无法保存 API 连接", details: code == 0 ? "无法确认连接已保存。" : output, fromManager: fromManager)
-                self.render()
-                self.syncAccountManagerModel()
+                self.syncUI(render: true)
                 return
             }
             self.updateAPIConnection(connection)
-            self.switchAccount(connection.name, intent: .saveAndSwitch, fromManager: fromManager)
+            self.switchAccount(connection.name, intent: .saveAndSwitch, confirmed: confirmed, fromManager: fromManager)
             self.restoreCallerWindow(fromManager: fromManager)
         }
     }
@@ -1578,8 +1514,7 @@ extension MenuApp {
         guard !updatingAccount else { return }
         updatingAccount = true
         updatingAccountName = name
-        render()
-        syncAccountManagerModel()
+        syncUI(render: true)
         backend(enabled ? "account-on" : "account-off", arguments: ["--account", name]) { code, output in
             self.updatingAccount = false
             self.updatingAccountName = nil
@@ -1595,8 +1530,7 @@ extension MenuApp {
                 alert.informativeText = "请重新打开面板后重试。"
                 alert.runModal()
             }
-            self.render()
-            self.syncAccountManagerModel()
+            self.syncUI(render: true)
             self.refresh()
         }
     }

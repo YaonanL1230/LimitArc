@@ -47,7 +47,7 @@ final class DesktopCardController: NSObject, NSMenuDelegate {
     private static let orbDisplayTargetKey = "orbDisplayTarget"
     private static let antigravityPoolKey = "desktopAntigravityPool"
     private static let defaultOpacity = 0.85
-    private static let opacityPresets = [100, 85, 70, 55, 40]
+    static let opacityPresets = [100, 85, 70, 55, 40]
     // The saved position is the top-left anchor of the original 46 pt window.
     private static let orbAnchorOffset: CGFloat = 23
 
@@ -277,26 +277,32 @@ final class DesktopCardController: NSObject, NSMenuDelegate {
         return menu
     }
 
-    private func triggerMenu() -> NSMenu {
-        let menu = NSMenu(title: "悬浮球展开方式")
+    private func choiceMenu<Choice: RawRepresentable & CaseIterable & Equatable>(
+        title: String, titleFor: (Choice) -> String, selected: Choice, action: Selector, store: NSHashTable<NSMenu>
+    ) -> NSMenu where Choice.RawValue == String {
+        let menu = NSMenu(title: title)
         menu.delegate = self
-        for choice in DesktopOrbTriggerMode.allCases {
-            addItem(choice.title, to: menu, action: #selector(changeOrbTrigger(_:)),
-                    checked: choice == orbTriggerMode, value: choice.rawValue)
+        for choice in Choice.allCases {
+            addItem(titleFor(choice), to: menu, action: action, checked: choice == selected, value: choice.rawValue)
         }
-        triggerMenus.add(menu)
+        store.add(menu)
         return menu
     }
 
-    private func orbTargetMenu() -> NSMenu {
-        let menu = NSMenu(title: "球面显示")
-        menu.delegate = self
-        for choice in DesktopOrbDisplayTarget.allCases {
-            addItem(choice.title, to: menu, action: #selector(changeOrbTarget(_:)),
-                    checked: choice == orbDisplayTarget, value: choice.rawValue)
+    private func syncChoiceMenus(_ store: NSHashTable<NSMenu>, selectedRawValue: String) {
+        for menu in store.allObjects {
+            for item in menu.items { item.state = (item.representedObject as? String == selectedRawValue) ? .on : .off }
         }
-        targetMenus.add(menu)
-        return menu
+    }
+
+    private func triggerMenu() -> NSMenu {
+        choiceMenu(title: "悬浮球展开方式", titleFor: \.title, selected: orbTriggerMode,
+                   action: #selector(changeOrbTrigger(_:)), store: triggerMenus)
+    }
+
+    private func orbTargetMenu() -> NSMenu {
+        choiceMenu(title: "球面显示", titleFor: \.title, selected: orbDisplayTarget,
+                   action: #selector(changeOrbTarget(_:)), store: targetMenus)
     }
 
     @objc private func changeOrbTarget(_ item: NSMenuItem) {
@@ -308,22 +314,14 @@ final class DesktopCardController: NSObject, NSMenuDelegate {
         guard choice != orbDisplayTarget else { return }
         orbDisplayTarget = choice
         preferences.set(choice.rawValue, forKey: Self.orbDisplayTargetKey)
-        for menu in targetMenus.allObjects {
-            for item in menu.items { item.state = (item.representedObject as? String == choice.rawValue) ? .on : .off }
-        }
+        syncChoiceMenus(targetMenus, selectedRawValue: choice.rawValue)
         updateOrb()
         onSettingsChanged()
     }
 
     private func antigravityPoolMenu() -> NSMenu {
-        let menu = NSMenu(title: "Antigravity 显示池")
-        menu.delegate = self
-        for choice in DesktopAntigravityPool.allCases {
-            addItem(choice.title, to: menu, action: #selector(chooseAntigravityPool(_:)),
-                    checked: choice == antigravityPool, value: choice.rawValue)
-        }
-        antigravityPoolMenus.add(menu)
-        return menu
+        choiceMenu(title: "Antigravity 显示池", titleFor: \.title, selected: antigravityPool,
+                   action: #selector(chooseAntigravityPool(_:)), store: antigravityPoolMenus)
     }
 
     @objc private func chooseAntigravityPool(_ item: NSMenuItem) {
@@ -335,9 +333,7 @@ final class DesktopCardController: NSObject, NSMenuDelegate {
         guard choice != antigravityPool else { return }
         antigravityPool = choice
         preferences.set(choice.rawValue, forKey: Self.antigravityPoolKey)
-        for menu in antigravityPoolMenus.allObjects {
-            for item in menu.items { item.state = (item.representedObject as? String == choice.rawValue) ? .on : .off }
-        }
+        syncChoiceMenus(antigravityPoolMenus, selectedRawValue: choice.rawValue)
         updateOrb()
         if let panel = cardPanel, panel.isVisible { renderCard(panel) }
         onAntigravityPoolChanged()
@@ -353,9 +349,7 @@ final class DesktopCardController: NSObject, NSMenuDelegate {
         guard choice != orbTriggerMode else { return }
         orbTriggerMode = choice
         preferences.set(choice.rawValue, forKey: Self.orbTriggerKey)
-        for menu in triggerMenus.allObjects {
-            for item in menu.items { item.state = (item.representedObject as? String == choice.rawValue) ? .on : .off }
-        }
+        syncChoiceMenus(triggerMenus, selectedRawValue: choice.rawValue)
         if mode == .floatingOrb {
             collapse()
             reconcileHover()
@@ -595,18 +589,20 @@ final class DesktopCardController: NSObject, NSMenuDelegate {
         return panel
     }
 
-    private func place(_ panel: NSPanel, size: NSSize, key: String) {
+    private func savedAnchor(forKey key: String) -> (anchor: NSPoint, bounds: NSRect)? {
         let saved = preferences.string(forKey: key).map(NSPointFromString)
-        guard let bounds = screenBounds(near: saved) else { return }
-        let anchor = saved ?? NSPoint(x: bounds.minX + 24, y: bounds.maxY - 24)
+        guard let bounds = screenBounds(near: saved) else { return nil }
+        return (saved ?? NSPoint(x: bounds.minX + 24, y: bounds.maxY - 24), bounds)
+    }
+
+    private func place(_ panel: NSPanel, size: NSSize, key: String) {
+        guard let (anchor, bounds) = savedAnchor(forKey: key) else { return }
         let proposed = NSRect(x: anchor.x, y: anchor.y - size.height, width: size.width, height: size.height)
         panel.setFrame(DesktopOrbPlacement.clamped(proposed, to: bounds), display: false)
     }
 
     private func placeOrb(_ orb: DesktopWidgetPanel) {
-        let saved = preferences.string(forKey: Self.orbPositionKey).map(NSPointFromString)
-        guard let bounds = screenBounds(near: saved) else { return }
-        let anchor = saved ?? NSPoint(x: bounds.minX + 24, y: bounds.maxY - 24)
+        guard let (anchor, _) = savedAnchor(forKey: Self.orbPositionKey) else { return }
         positionOrb(orb, centeredAt: NSPoint(x: anchor.x + Self.orbAnchorOffset, y: anchor.y - Self.orbAnchorOffset))
     }
 

@@ -1,12 +1,11 @@
 """Read and change the Codex model provider without replacing user config."""
-import re
+from pathlib import Path
 
-from api_connections import KEYS_PATH, NAME_PREFIX, name_for_url
+from api_connections import KEYS_PATH, NAME_PREFIX, VALID_NAME as CONNECTION_NAME, name_for_url
 
 
 ROUTING_ERROR = '无法确认 Codex 模型提供方，请检查 Codex 配置。'
 SHARED_PROVIDER = 'custom'
-CONNECTION_NAME = re.compile(re.escape(NAME_PREFIX) + r'[0-9a-f]{24}')
 
 
 def read(call):
@@ -55,6 +54,7 @@ def shared_official_table(routing):
 
 
 def connection_name(routing):
+    """Return the logical provider for config edits, including a route needing repair."""
     provider = routing['provider']
     if CONNECTION_NAME.fullmatch(provider):
         return provider
@@ -75,6 +75,37 @@ def connection_name(routing):
             and not table.get('requires_openai_auth')):
         return name
     return None
+
+
+def _matches_api(table, path):
+    auth = table.get('auth')
+    return (table.get('wire_api') == 'responses' and isinstance(auth, dict)
+            and auth.get('command') == '/bin/cat' and auth.get('args') == [str(path)]
+            and not any(table.get(key) for key in (
+                'requires_openai_auth', 'env_key', 'experimental_bearer_token', 'gateway_oauth',
+                'aws', 'http_headers', 'env_http_headers', 'query_params')))
+
+
+def api_identity(routing, root):
+    """Verify the effective endpoint and credential source before marking a route active."""
+    provider = routing['provider']
+    table = _provider_table(routing, provider)
+    name = connection_name(routing)
+    key_dir = (Path(root) / KEYS_PATH).absolute()
+    auth = table.get('auth')
+    args = auth.get('args') if isinstance(auth, dict) else None
+    referenced = None
+    if isinstance(args, list) and len(args) == 1 and isinstance(args[0], str):
+        path = Path(args[0])
+        if path.parent == key_dir and path.suffix == '.key' and CONNECTION_NAME.fullmatch(path.stem):
+            referenced = path.stem
+    if name:
+        try:
+            if name_for_url(table.get('base_url')) != name or not _matches_api(table, key_dir / (name + '.key')):
+                name = None
+        except ValueError:
+            name = None
+    return {'officialProvider': False, 'provider': provider, 'connectionName': name, 'referencedKey': referenced}
 
 
 def select_chatgpt(call, routing, preferred=None, model_settings=None, shared_table=None):
@@ -116,13 +147,9 @@ def select_api(call, connection, routing=None, model_settings=None, shared=False
 
     def verify(updated):
         current = (updated['config'].get('model_providers') or {}).get(provider) or {}
-        auth = current.get('auth') or {}
         return (updated['provider'] == provider and not updated['official']
-                and current.get('base_url') == table['base_url'] and current.get('wire_api') == 'responses'
-                and auth.get('command') == table['auth']['command'] and auth.get('args') == table['auth']['args']
-                and not any(current.get(key) for key in (
-                    'requires_openai_auth', 'env_key', 'experimental_bearer_token', 'gateway_oauth', 'aws',
-                    'http_headers', 'env_http_headers', 'query_params')))
+                and current.get('base_url') == table['base_url']
+                and _matches_api(current, connection['key_path']))
 
     desired = {'model_provider': provider, f'model_providers.{provider}': table, **(model_settings or {})}
     return _change(call, routing, desired, verify, force=force)

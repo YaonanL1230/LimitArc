@@ -15,20 +15,22 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
-import threading
 import time
 import uuid
 
 import scheduling
 from runtime import (
-    Cancelled, Ledger, atomic_write, execute, file_stamp, locked, make_action_token,
-    prune_run_dirs, resolve_run_folder, signals, sqlite_stamp, stamp, valid_action_token,
+    BoundedCache, Cancelled, Ledger, aggregate_today_status, atomic_write, execute, file_stamp,
+    has_table, locked, make_action_token, occurrence_kind_label, open_sqlite_ro, prune_run_dirs,
+    resolve_run_folder, signals, sleep_jitter, sqlite_stamp, stamp, valid_action_token,
+    wake_slot_title,
 )
 
-_CACHE_LOCK = threading.Lock()
-_PREFS_CACHE = {}
-_MODELS_CACHE = {}
-_TODAY_CACHE = {}
+_PREFS_CACHE = BoundedCache(8)
+_MODELS_CACHE = BoundedCache(
+    8, copy_fn=lambda c: {'updatedAt': c['updatedAt'], 'models': list(c['models']), 'recommendedModels': dict(c['recommendedModels'])},
+)
+_TODAY_CACHE = BoundedCache(16, copy_fn=lambda r: {**r, 'periods': [dict(p) for p in r['periods']]})
 
 
 DATABASE = '.local/state/agy-runs.sqlite3'
@@ -72,6 +74,7 @@ REASON_LABELS = {
     'model_pool_mismatch': '模型池不匹配',
     'saved_account_access': '账号凭据待授权',
     'identity_mismatch': '账号身份不匹配',
+    'login_changed': '登录已变化，请重新检查唤醒条件',
     'timeout': '请求超时',
     'network_error': '网络异常',
     'batch_deadline': '超出总时限',
@@ -216,8 +219,8 @@ def pending(root, plan, slot):
     path = root / DATABASE
     rows = {}
     if path.exists():
-        with sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=1) as db:
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
+        with open_sqlite_ro(path) as db:
+            if has_table(db, 'runs'):
                 rows = _slot_records(db, slot)
     for target in plan.targets:
         row = rows.get(target.key)
@@ -318,14 +321,8 @@ def _execute_target(root, ledger, target, occurrence, folder, deadline):
 
 
 def _sleep_jitter(bounds, deadline):
-    low, high = bounds
-    remaining = deadline - time.monotonic() - JITTER_DEADLINE_RESERVE_SECONDS
-    if remaining <= 0:
-        return 0.0
-    delay = min(random.uniform(low, high), remaining)
-    if delay > 0:
-        time.sleep(delay)
-    return max(0.0, delay)
+    return sleep_jitter(bounds, deadline, JITTER_DEADLINE_RESERVE_SECONDS,
+                        uniform_fn=random.uniform, sleep_fn=time.sleep, monotonic_fn=time.monotonic)
 
 
 def batch_timeout(target_count):
@@ -387,10 +384,9 @@ def history(root, limit=20):
     path = root / DATABASE
     if not path.exists():
         return []
-    with sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=1) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
+    with open_sqlite_ro(path, row_factory=sqlite3.Row) as db:
+        if not has_table(db, 'runs'):
             return []
-        db.row_factory = sqlite3.Row
         rows = db.execute('SELECT * FROM runs ORDER BY started DESC, rowid DESC LIMIT ?', (limit,)).fetchall()
     entries = []
     for row in rows:
@@ -436,14 +432,13 @@ def period_rows(root, cfg, time_str, now=None):
     path = root / DATABASE
     rows = {}
     if path.exists():
-        with sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=1) as db:
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
-                db.row_factory = sqlite3.Row
+        with open_sqlite_ro(path, row_factory=sqlite3.Row) as db:
+            if has_table(db, 'runs'):
                 for row in db.execute('SELECT * FROM runs WHERE occurrence=?', (slot,)):
                     data = dict(row)
                     data['evidence'] = _load_evidence(root, data)
                     rows[row['account']] = data
-                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agy_wake_retries'").fetchone():
+                if has_table(db, 'agy_wake_retries'):
                     for row in db.execute('''SELECT r.*, t.source_occurrence FROM runs r JOIN agy_wake_retries t
                             ON r.account=t.account AND r.occurrence=t.occurrence
                             WHERE t.parent_occurrence=? ORDER BY r.started, r.rowid''', (slot,)):
@@ -548,50 +543,22 @@ def today_status(root, cfg, now=None):
     day_targets = [scheduling.target_today({**cfg, 'target_time': t}, now) for t in periods]
     day_key = day_targets[0].date().isoformat() if day_targets else ''
     due_mask = tuple(now >= t for t in day_targets)
-    db_stamp = sqlite_stamp(root / DATABASE)
     cache_key = (
-        str(root), db_stamp, plan, tuple(periods),
+        str(root), sqlite_stamp(root / DATABASE), plan, tuple(periods),
         tuple(sorted(disabled_times)), cfg['target_timezone'], day_key, due_mask,
     )
-    with _CACHE_LOCK:
-        cached = _TODAY_CACHE.get(cache_key)
+    cached = _TODAY_CACHE.get(cache_key)
     if cached is not None:
-        return {**cached, 'periods': [dict(p) for p in cached['periods']]}
-    results = []
-    for time_str, target_dt in zip(periods, day_targets):
-        if not scheduling.exists(target_dt):
-            res = {'state': 'skipped', 'text': '已跳过', 'details': f'{time_str} · 当地时钟跳过此时段', 'activeSlot': False}
-        elif time_str in disabled_times:
-            res = {'state': 'skipped', 'text': '已跳过', 'details': f'{time_str} · 时段已停用', 'activeSlot': False}
-        else:
-            res = period_status(root, cfg, time_str, now=now)
-        results.append({'time': time_str, 'state': res['state'], 'text': res['text'],
-                        'details': res['details'], '_active': res.get('activeSlot', True)})
-
-    active = [r for r in results if r['_active']]
-    done = sum(r['state'] == 'succeeded' for r in active)
-    if not active:
-        state = 'disabled'
-    else:
-        state = next((s for s in ('failed', 'unknown', 'running') if any(r['state'] == s for r in active)),
-                     'succeeded' if done == len(active) else 'partial' if done else 'pending')
-    public_periods = [{k: v for k, v in r.items() if k != '_active'} for r in results]
+        return cached
     header_note = '按目标时区的今日 Antigravity 唤醒统计；所有已启用模型池完成唤醒（或窗口已在运行）计为完成。'
     if plan.enabled and plan.only_slot:
         header_note += f'\n当前单次试运行时间：{plan.only_slot}'
-    result = {
-        'state': state,
-        'text': f'今日完成 {done}/{len(active)}',
-        'completed': done,
-        'total': len(active),
-        'details': header_note + '\n' + '\n\n'.join(r['details'] for r in public_periods),
-        'periods': public_periods,
-    }
-    with _CACHE_LOCK:
-        if len(_TODAY_CACHE) >= 16:
-            _TODAY_CACHE.clear()
-        _TODAY_CACHE[cache_key] = {**result, 'periods': [dict(p) for p in result['periods']]}
-    return result
+    result = aggregate_today_status(
+        periods, day_targets, disabled_times,
+        lambda time_str: period_status(root, cfg, time_str, now=now),
+        header_note, exists_fn=scheduling.exists,
+    )
+    return _TODAY_CACHE.set(cache_key, result)
 
 
 def _read_prefs(root):
@@ -600,8 +567,7 @@ def _read_prefs(root):
     if st is None:
         return {}
     key = (str(path), st)
-    with _CACHE_LOCK:
-        cached = _PREFS_CACHE.get(key)
+    cached = _PREFS_CACHE.get(key)
     if cached is not None:
         return json.loads(cached)
     if not path.is_file():
@@ -610,10 +576,7 @@ def _read_prefs(root):
         raw = path.read_text()
         data = json.loads(raw)
         if isinstance(data, dict):
-            with _CACHE_LOCK:
-                if len(_PREFS_CACHE) >= 8:
-                    _PREFS_CACHE.clear()
-                _PREFS_CACHE[key] = raw
+            _PREFS_CACHE.set(key, raw)
             return data
         return {}
     except (OSError, ValueError):
@@ -705,14 +668,9 @@ def _read_models_cache(root):
     if st is None:
         return {'updatedAt': None, 'models': []}
     key = (str(path), st)
-    with _CACHE_LOCK:
-        cached = _MODELS_CACHE.get(key)
+    cached = _MODELS_CACHE.get(key)
     if cached is not None:
-        return {
-            'updatedAt': cached['updatedAt'],
-            'models': list(cached['models']),
-            'recommendedModels': dict(cached['recommendedModels']),
-        }
+        return cached
     if not path.is_file():
         return {'updatedAt': None, 'models': []}
     try:
@@ -730,11 +688,7 @@ def _read_models_cache(root):
         pool = item.get('pool') or pool_for_model(slug)
         if pool not in POOL_ORDER or not _MODEL_SLUG_RE.fullmatch(slug):
             continue
-        models.append({
-            'slug': slug,
-            'label': str(item.get('label') or slug).strip(),
-            'pool': pool,
-        })
+        models.append({'slug': slug, 'label': str(item.get('label') or slug).strip(), 'pool': pool})
     updated_at = payload.get('updatedAt')
     models_tuple = tuple(models)
     rec = {pool: lightest_model(models_tuple, pool) or DEFAULT_MODELS[pool] for pool in POOL_ORDER}
@@ -743,11 +697,7 @@ def _read_models_cache(root):
         'models': models_tuple,
         'recommendedModels': rec,
     }
-    with _CACHE_LOCK:
-        if len(_MODELS_CACHE) >= 8:
-            _MODELS_CACHE.clear()
-        _MODELS_CACHE[key] = result
-    return {'updatedAt': result['updatedAt'], 'models': list(result['models']), 'recommendedModels': dict(rec)}
+    return _MODELS_CACHE.set(key, result)
 
 
 def cached_models(root):
@@ -830,67 +780,9 @@ def _resolved_saved_models(root, plan, acct_prefs, recommended, account_id):
     return saved_models
 
 
-def set_pool_model(root, pool, model=None, account_id=CURRENT_ACCOUNT_ID):
-    if pool not in POOL_ORDER:
+def _mutate_agy_config(root, account_id, pool, mutator, *, require_pool=False):
+    if require_pool and pool not in POOL_ORDER:
         raise ValueError('无效的模型池名称。')
-    if account_id is None:
-        account_id = CURRENT_ACCOUNT_ID
-    if not isinstance(account_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', account_id):
-        raise ValueError('无效的 Antigravity 标识。')
-    account_id = CURRENT_ACCOUNT_ID
-
-    cleaned_model = str(model).strip() if model is not None else ''
-    if cleaned_model:
-        detected_pool = pool_for_model(cleaned_model)
-        if detected_pool != pool:
-            raise ValueError(f'模型 {cleaned_model} 不属于 {pool} 模型池。')
-    else:
-        cleaned_model = None
-
-    import power_schedule
-    import wake
-
-    with locked(root / '.local/state/config.lock'):
-        local_path = root / 'config/local.json'
-        local = json.loads(local_path.read_text()) if local_path.exists() else {}
-        cfg = wake.config()
-        try:
-            plan = settings(cfg)
-        except ValueError:
-            plan = Settings(False, (), '')
-        prefs = _read_prefs(root)
-        acct_prefs = prefs.get(account_id) if isinstance(prefs.get(account_id), dict) else {}
-        recommended = recommended_models(root)
-        saved_models = _resolved_saved_models(root, plan, acct_prefs, recommended, account_id)
-        saved_pools = [p for p in (acct_prefs.get('pools') or []) if p in POOL_ORDER]
-
-        if cleaned_model is not None:
-            saved_models[pool] = cleaned_model
-        else:
-            saved_models.pop(pool, None)
-
-        effective_model = saved_models.get(pool) or recommended[pool]
-        if plan.targets:
-            updated_targets = []
-            for t in plan.targets:
-                target_model = effective_model if (t.account_id == account_id and t.pool == pool) else t.model
-                updated_targets.append({'account_id': t.account_id, 'pool': t.pool, 'model': target_model})
-            updated_agy = {'enabled': plan.enabled, 'targets': updated_targets}
-            if plan.only_slot:
-                updated_agy['only_slot'] = plan.only_slot
-            settings({'agy_wake': updated_agy})
-            local['agy_wake'] = updated_agy
-            wake.atomic_write(local_path, (json.dumps(local, indent=2) + '\n').encode())
-
-        prefs[account_id] = {'pools': saved_pools or ['gemini'], 'models': saved_models}
-        _write_prefs(root, prefs)
-
-    fresh_cfg = wake.config()
-    power_schedule.sync(fresh_cfg, backoff_seconds=3600)
-    return ui_snapshot(root, fresh_cfg)
-
-
-def set_wake_toggle(root, account_id=CURRENT_ACCOUNT_ID, enabled=True, pool=None):
     if account_id is None:
         account_id = CURRENT_ACCOUNT_ID
     if not isinstance(account_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', account_id):
@@ -905,9 +797,8 @@ def set_wake_toggle(root, account_id=CURRENT_ACCOUNT_ID, enabled=True, pool=None
     with locked(root / '.local/state/config.lock'):
         local_path = root / 'config/local.json'
         local = json.loads(local_path.read_text()) if local_path.exists() else {}
-        cfg = wake.config()
         try:
-            plan = settings(cfg)
+            plan = settings(wake.config())
         except ValueError:
             plan = Settings(False, (), '')
         prefs = _read_prefs(root)
@@ -915,40 +806,71 @@ def set_wake_toggle(root, account_id=CURRENT_ACCOUNT_ID, enabled=True, pool=None
         recommended = recommended_models(root)
         saved_models = _resolved_saved_models(root, plan, acct_prefs, recommended, account_id)
         saved_pools = [p for p in (acct_prefs.get('pools') or []) if p in POOL_ORDER]
-
-        current_pools = [t.pool for t in plan.targets if t.account_id == account_id]
-
-        if pool is not None:
-            next_pools = [p for p in POOL_ORDER if (p in current_pools and (p != pool or enabled)) or (p == pool and enabled)]
-            if next_pools:
-                saved_pools = next_pools
-        else:
-            if enabled:
-                next_pools = saved_pools or current_pools or ['gemini']
-                saved_pools = next_pools
-            else:
-                if current_pools:
-                    saved_pools = current_pools
-                next_pools = []
-
-        merged_targets = [
-            {'account_id': account_id, 'pool': p, 'model': saved_models.get(p) or recommended[p]}
-            for p in POOL_ORDER if p in next_pools
-        ]
-        updated_agy = {
-            'enabled': bool(merged_targets),
-            'targets': merged_targets,
-        }
-        # Validate before writing.
-        settings({'agy_wake': updated_agy})
-        local['agy_wake'] = updated_agy
-        wake.atomic_write(local_path, (json.dumps(local, indent=2) + '\n').encode())
-        prefs[account_id] = {'pools': saved_pools or ['gemini'], 'models': saved_models}
+        updated_agy, next_saved_pools = mutator(account_id, plan, recommended, saved_models, saved_pools)
+        if updated_agy is not None:
+            settings({'agy_wake': updated_agy})
+            local['agy_wake'] = updated_agy
+            wake.atomic_write(local_path, (json.dumps(local, indent=2) + '\n').encode())
+        prefs[account_id] = {'pools': next_saved_pools or ['gemini'], 'models': saved_models}
         _write_prefs(root, prefs)
 
     fresh_cfg = wake.config()
     power_schedule.sync(fresh_cfg, backoff_seconds=3600)
     return ui_snapshot(root, fresh_cfg)
+
+
+def set_pool_model(root, pool, model=None, account_id=CURRENT_ACCOUNT_ID):
+    cleaned_model = str(model).strip() if model is not None else ''
+    if cleaned_model:
+        if pool not in POOL_ORDER:
+            raise ValueError('无效的模型池名称。')
+        if pool_for_model(cleaned_model) != pool:
+            raise ValueError(f'模型 {cleaned_model} 不属于 {pool} 模型池。')
+    else:
+        cleaned_model = None
+
+    def update(acct_id, plan, recommended, saved_models, saved_pools):
+        if cleaned_model is not None:
+            saved_models[pool] = cleaned_model
+        else:
+            saved_models.pop(pool, None)
+        if not plan.targets:
+            return None, saved_pools
+        effective = saved_models.get(pool) or recommended[pool]
+        updated_targets = [
+            {'account_id': t.account_id, 'pool': t.pool,
+             'model': effective if (t.account_id == acct_id and t.pool == pool) else t.model}
+            for t in plan.targets
+        ]
+        updated_agy = {'enabled': plan.enabled, 'targets': updated_targets}
+        if plan.only_slot:
+            updated_agy['only_slot'] = plan.only_slot
+        return updated_agy, saved_pools
+
+    return _mutate_agy_config(root, account_id, pool, update, require_pool=True)
+
+
+def set_wake_toggle(root, account_id=CURRENT_ACCOUNT_ID, enabled=True, pool=None):
+    def update(acct_id, plan, recommended, saved_models, saved_pools):
+        current_pools = [t.pool for t in plan.targets if t.account_id == acct_id]
+        if pool is not None:
+            next_pools = [p for p in POOL_ORDER if (p in current_pools and (p != pool or enabled)) or (p == pool and enabled)]
+            if next_pools:
+                saved_pools = next_pools
+        elif enabled:
+            next_pools = saved_pools or current_pools or ['gemini']
+            saved_pools = next_pools
+        else:
+            if current_pools:
+                saved_pools = current_pools
+            next_pools = []
+        merged_targets = [
+            {'account_id': acct_id, 'pool': p, 'model': saved_models.get(p) or recommended[p]}
+            for p in POOL_ORDER if p in next_pools
+        ]
+        return {'enabled': bool(merged_targets), 'targets': merged_targets}, saved_pools
+
+    return _mutate_agy_config(root, account_id, pool, update)
 
 
 def _format_sample(sample):
@@ -975,9 +897,8 @@ def execution_details(root, cfg, time_str=None):
         rows = {}
         path = root / DATABASE
         if path.exists():
-            with sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=1) as db:
-                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
-                    db.row_factory = sqlite3.Row
+            with open_sqlite_ro(path, row_factory=sqlite3.Row) as db:
+                if has_table(db, 'runs'):
                     for row in db.execute('SELECT * FROM runs ORDER BY started DESC, rowid DESC'):
                         if row['account'] not in rows:
                             data = dict(row)
@@ -1047,13 +968,12 @@ def wake_records(root, cfg):
     path = root / DATABASE
     parts = ['最近 30 条 Antigravity 唤醒记录（含定时、重试及手动执行）']
     if path.exists():
-        with sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=1) as db:
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
-                db.row_factory = sqlite3.Row
+        with open_sqlite_ro(path, row_factory=sqlite3.Row) as db:
+            if has_table(db, 'runs'):
                 for row in db.execute('SELECT * FROM runs ORDER BY started DESC, rowid DESC LIMIT 30'):
                     data = dict(row)
                     data['evidence'] = _load_evidence(root, data)
-                    kind = '手动' if row['occurrence'].startswith('manual-') else '重试' if row['occurrence'].startswith('retry-') else '定时'
+                    kind = occurrence_kind_label(row['occurrence'])
                     _, label = _row_outcome(data)
                     name = _key_label(row['account'], plan)
                     parts.append(f'{row["started"]} · {name} · {kind} · {label}\n{row["occurrence"]}')
@@ -1067,10 +987,15 @@ def _is_retryable_row(row):
     if not row:
         return False
     status = row.get('status')
+    evidence = row.get('evidence') or {}
+    reason = evidence.get('reason')
+    if reason == 'login_changed':
+        # A new login requires an explicit preview. A switch during verification
+        # must never turn an already dispatched prompt into a retry candidate.
+        return status == 'skipped' and row.get('attempts') == 0 and evidence.get('attempted') is False
     if status == 'failed':
         return True
     if status == 'skipped':
-        reason = (row.get('evidence') or {}).get('reason')
         return reason in RETRYABLE_REASONS
     return False
 
@@ -1132,7 +1057,7 @@ def _preflight_target(root, item):
 
 
 def wake_preview(root, cfg, time_str=None):
-    title = (time_str + (' 早间唤醒' if time_str < '10:00' else ' 午间唤醒' if time_str < '15:00' else ' 定时唤醒') + ' · Antigravity') if time_str else '手动运行 Antigravity 唤醒'
+    title = wake_slot_title(time_str, ' · Antigravity') or '手动运行 Antigravity 唤醒'
     details = ['只对满足条件且 5 小时窗口尚未开启的模型池发送最小请求（禁用工具与 AI 积分回退）；预览阶段不发送任何模型提示词。']
     checks = []
     show_action = time_str is None
@@ -1211,12 +1136,7 @@ def wake_execute(root, cfg, time_str=None, token=None):
                         continue
 
                     if time_str and slot and candidate['source'].get('occurrence'):
-                        ledger.db.execute('''CREATE TABLE IF NOT EXISTS agy_wake_retries(
-                            account TEXT, occurrence TEXT, parent_occurrence TEXT, source_occurrence TEXT,
-                            PRIMARY KEY(account, occurrence))''')
-                        ledger.db.execute('INSERT OR IGNORE INTO agy_wake_retries VALUES(?,?,?,?)',
-                                          (item.key, occurrence, slot, candidate['source']['occurrence']))
-                        ledger.db.commit()
+                        ledger.record_retry('agy_wake_retries', item.key, occurrence, slot, candidate['source']['occurrence'])
 
                     summary = _execute_target(root, ledger, item, occurrence, folder, deadline)
                     status = summary['status']

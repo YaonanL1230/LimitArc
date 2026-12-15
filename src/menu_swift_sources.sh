@@ -23,7 +23,6 @@ MENU_SWIFT_SOURCES=(
     "$ROOT/src/PanelComponents.swift"
     "$ROOT/src/EmeraldHistory.swift"
     "$ROOT/src/APIHealthMonitor.swift"
-    "$ROOT/src/APIHealthView.swift"
     "$ROOT/src/EmeraldStatisticsWindow.swift"
     "$ROOT/src/AccountManagerWindow.swift"
     "$ROOT/src/GoogleAntigravityQuotaProvider.swift"

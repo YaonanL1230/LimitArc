@@ -7,19 +7,17 @@ import plistlib
 import re
 import subprocess
 import sys
-import threading
 import time
 from xml.parsers.expat import ExpatError
 
 import scheduling
 from app_identifiers import DAILY_LABEL, daily_agent_path
-from runtime import file_stamp, locked
+from runtime import BoundedCache, file_stamp, locked
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / '.local/power'
 AUTOWAKE_PLIST = Path('/Library/Preferences/SystemConfiguration/com.apple.AutoWake.plist')
-_SYNC_CACHE_LOCK = threading.Lock()
-_SYNC_CACHE = {}
+_SYNC_CACHE = BoundedCache(8, copy_fn=dict)
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
 
@@ -78,6 +76,14 @@ def _daily_agent_installed():
         return False
 
 
+def _sync_cache_key(desired):
+    plist_stamp = file_stamp(AUTOWAKE_PLIST)
+    return plist_stamp, (
+        str(STATE), desired, plist_stamp, file_stamp(daily_agent_path()),
+        file_stamp(STATE / 'owned-wake.txt'), file_stamp(STATE / 'sync-backoff.json'),
+    )
+
+
 def sync(cfg, interactive=False, now=None, local_zone=None, *, backoff_seconds=0):
     next_wake = scheduling.next_wake(cfg, now, local_zone)
     desired = next_wake.strftime('%H:%M') if next_wake else None
@@ -87,39 +93,22 @@ def sync(cfg, interactive=False, now=None, local_zone=None, *, backoff_seconds=0
         not interactive and backoff_seconds > 0 and now is None and local_zone is None
         and schedule is _ORIG_SCHEDULE and subprocess.run is _ORIG_SUBPROCESS_RUN
     )
-    cache_key = None
     if can_cache:
-        plist_stamp = file_stamp(AUTOWAKE_PLIST)
-        cache_key = (
-            str(STATE), desired, plist_stamp, file_stamp(daily_agent_path()),
-            file_stamp(STATE / 'owned-wake.txt'),
-            file_stamp(STATE / 'sync-backoff.json'),
-        )
-        now_mono = time.monotonic()
-        with _SYNC_CACHE_LOCK:
-            cached = _SYNC_CACHE.get(cache_key)
-        if cached is not None and now_mono < cached[0]:
-            return dict(cached[1])
+        _, cache_key = _sync_cache_key(desired)
+        cached = _SYNC_CACHE.get_ttl(cache_key)
+        if cached is not None:
+            return cached
     elif interactive or backoff_seconds == 0:
-        with _SYNC_CACHE_LOCK:
-            _SYNC_CACHE.clear()
+        _SYNC_CACHE.clear()
     command = ['sudo', '/usr/bin/pmset', 'repeat', 'wakeorpoweron', 'MTWRFSU', desired + ':00'] if desired else ['sudo', '/usr/bin/pmset', 'repeat', 'cancel']
     prompt = 'Power wake needs synchronization. Run in Terminal: python3 src/wake.py power-install'
     report = {'synced': False, 'local_wake': desired, 'message': prompt}
+
     def _remember(result):
-        if cache_key is not None and result.get('local_wake') == desired:
-            # Refresh file stamps after any potential state update, and bound TTL if plist absent or throttled.
-            final_plist = file_stamp(AUTOWAKE_PLIST)
-            final_key = (
-                str(STATE), desired, final_plist, file_stamp(daily_agent_path()),
-                file_stamp(STATE / 'owned-wake.txt'),
-                file_stamp(STATE / 'sync-backoff.json'),
-            )
+        if can_cache and result.get('local_wake') == desired:
+            final_plist, final_key = _sync_cache_key(desired)
             ttl = 60.0 if (final_plist is None or not result.get('synced')) else 300.0
-            with _SYNC_CACHE_LOCK:
-                if len(_SYNC_CACHE) >= 8:
-                    _SYNC_CACHE.clear()
-                _SYNC_CACHE[final_key] = (time.monotonic() + ttl, dict(result))
+            _SYNC_CACHE.set_ttl(final_key, result, ttl)
         return result
     try:
         with locked(STATE / 'management.lock'):

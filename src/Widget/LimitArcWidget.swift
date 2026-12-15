@@ -34,7 +34,7 @@ private struct LimitArcWidget: Widget {
                 .containerBackground(.fill.tertiary, for: .widget)
         }
         .configurationDisplayName("LimitArc")
-        .description("查看 Codex 和 Antigravity 的 5h 与每周余量。")
+        .description("查看 Codex 和 Antigravity 各额度周期的剩余量。")
         .supportedFamilies([.systemSmall, .systemMedium])
         .contentMarginsDisabled()
     }

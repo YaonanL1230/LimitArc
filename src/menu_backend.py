@@ -1,12 +1,12 @@
 """Local menu status and commands for saved accounts and API connections."""
 import argparse
-import base64
 import datetime as dt
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -23,6 +23,7 @@ import agy_wake
 import api_connections
 import api_response_health
 import cc_switch_models
+from codex_auth import auth_info, jwt_claims, plan_label, read_auth_info, same_workspace_login
 import codex_routing
 import emerald_health
 import usage_stats
@@ -34,19 +35,18 @@ import quota
 from banked_reset import BankedResetService
 import live_session
 from runtime import (
-    Cancelled, FIXED_ZONE, file_stamp, locked, make_action_token, resolve_run_folder,
-    signals, sqlite_stamp, valid_action_token,
+    BoundedCache, Cancelled, FIXED_ZONE, aggregate_today_status, file_stamp, has_table, locked,
+    make_action_token, occurrence_kind_label, open_sqlite_ro, resolve_run_folder, signals,
+    sqlite_stamp, valid_action_token, wake_slot_title,
 )
 
-_CACHE_LOCK = threading.Lock()
-_AUTH_INFO_CACHE = {}
-_DISPLAY_NAMES_CACHE = {}
-_LAUNCHCTL_CACHE = {}
-_LATEST_RUNS_CACHE = {}
-_TODAY_STATUS_CACHE = {}
-_WAKE_MODEL_SUMMARY_CACHE = {}
+_DISPLAY_NAMES_CACHE = BoundedCache(8, copy_fn=dict)
+_LAUNCHCTL_CACHE = BoundedCache(8)
+_LATEST_RUNS_CACHE = BoundedCache(8, copy_fn=dict)
+_TODAY_STATUS_CACHE = BoundedCache(16, copy_fn=lambda s: {**s, 'periods': [dict(p) for p in s['periods']]})
+_WAKE_MODEL_SUMMARY_CACHE = BoundedCache(8, copy_fn=dict)
+_AUTH_ACCOUNTS_CACHE = BoundedCache(8)
 _ORIG_SUBPROCESS_RUN = subprocess.run
-_ORIG_ACCOUNT_INFO = None
 _ORIG_QUOTA_READ_CACHE = quota.read_cache
 
 
@@ -54,45 +54,28 @@ class SwitchError(ValueError):
     """An account-switch failure safe to display in the menu."""
 
 
+class LiveLoginNotSaved(SwitchError):
+    """The confirmed live login still needs renewal even if saving the default failed."""
+
+    def __init__(self, name, info, reason):
+        super().__init__('运行中的 Codex 已切换，但默认登录未保存。' + reason)
+        self.name = name
+        self.identity = {'accountId': info['accountId'], 'email': info['email']}
+
+
+class UnconfirmedLogin(SwitchError):
+    """The server may have changed identity. Stop serving the old login until verified."""
+
+
+class LoginBusy(SwitchError):
+    """A temporary lock conflict is not evidence of an invalid login."""
+
+
 def account_info(account):
-    auth_path = os.path.join(str(quota.home_for(account)), 'auth.json')
-    stamp = file_stamp(auth_path)
-    if stamp is None:
-        return {'email': None, 'plan': '', 'accountId': None}
-    key = (auth_path, stamp)
-    with _CACHE_LOCK:
-        cached = _AUTH_INFO_CACHE.get(key)
-    if cached is not None:
-        return dict(cached)
-    try:
-        with open(auth_path, 'r', encoding='utf-8') as source:
-            info = auth_info(json.load(source))
-    except (OSError, ValueError):
-        return {'email': None, 'plan': '', 'accountId': None}
-    with _CACHE_LOCK:
-        if len(_AUTH_INFO_CACHE) >= 32:
-            _AUTH_INFO_CACHE.clear()
-        _AUTH_INFO_CACHE[key] = dict(info)
-    return info
+    return read_auth_info(quota.home_for(account))
 
 
 _ORIG_ACCOUNT_INFO = account_info
-
-
-def auth_info(data):
-    try:
-        if data.get('auth_mode') == 'apikey' or (data.get('OPENAI_API_KEY') and not data.get('tokens')):
-            return {'email': None, 'plan': '', 'accountId': None, 'authType': 'apiKey'}
-        if data.get('auth_mode') not in (None, 'chatgpt'):
-            return {'email': None, 'plan': '', 'accountId': None}
-        part = data['tokens']['id_token'].split('.')[1]
-        claims = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
-        plan = claims.get('https://api.openai.com/auth', {}).get('chatgpt_plan_type')
-        labels = {'plus': 'Plus', 'pro': 'Pro', 'free': 'Free', 'team': 'Team', 'business': 'Business', 'enterprise': 'Enterprise'}
-        return {'email': claims.get('email'), 'plan': labels.get(plan, ''),
-                'accountId': data['tokens'].get('account_id') or claims.get('https://api.openai.com/auth', {}).get('chatgpt_account_id')}
-    except (AttributeError, ValueError, KeyError, IndexError, TypeError):
-        return {'email': None, 'plan': '', 'accountId': None}
 
 
 def parse_login_credentials(credentials):
@@ -111,7 +94,6 @@ def identity(account):
 
 
 _ORIG_IDENTITY = identity
-_AUTH_ACCOUNTS_CACHE = {}
 
 
 def display_accounts(cfg):
@@ -127,18 +109,13 @@ def read_display_names():
     if stamp is None:
         return {}
     key = (str(path), stamp)
-    with _CACHE_LOCK:
-        cached = _DISPLAY_NAMES_CACHE.get(key)
+    cached = _DISPLAY_NAMES_CACHE.get(key)
     if cached is not None:
-        return dict(cached)
+        return cached
     value = json.loads(path.read_text())
     if not isinstance(value, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in value.items()):
         raise ValueError('用户名记录格式无效。')
-    with _CACHE_LOCK:
-        if len(_DISPLAY_NAMES_CACHE) >= 8:
-            _DISPLAY_NAMES_CACHE.clear()
-        _DISPLAY_NAMES_CACHE[key] = dict(value)
-    return value
+    return _DISPLAY_NAMES_CACHE.set(key, value)
 
 
 def set_account_display_name(name, value):
@@ -160,9 +137,10 @@ def set_account_display_name(name, value):
     return {'name': name, 'displayName': value or None}
 
 
-def current_account(accounts, default_home=None, *, require_route=False):
+def current_account(accounts, default_home=None, *, require_route=False, require_identity=False):
     home = default_home or Path.home() / '.codex'
     current = account_info({'codex_home': str(home)})
+    running = None
     source = '默认 Codex 登录'
     if default_home is None:
         try:
@@ -173,15 +151,28 @@ def current_account(accounts, default_home=None, *, require_route=False):
             elif (home / 'config.toml').exists():
                 with config_call(wake.config(), home) as call:
                     routing = codex_routing.read(call)
-                current.update(officialProvider=routing['official'], provider=routing['provider'],
-                               connectionName=codex_routing.connection_name(routing))
+                if not routing['official']:
+                    current.update(codex_routing.api_identity(routing, wake.ROOT))
         except (OSError, ValueError, KeyError):
+            if require_identity:
+                raise ValueError('无法确认 Codex 当前账户，已保留登录，请稍后重试。') from None
             if require_route:
                 raise ValueError('无法确认 Codex 当前路由，已保留 API 连接和密钥。') from None
             return {'currentName': None, 'currentEmail': None,
                     'currentMessage': '无法确认运行中的 Codex 账户，请稍后重试。'}
     if current.get('officialProvider') is False or current.get('authType') == 'apiKey':
-        return api_selection(current.get('connectionName') or current.get('provider'))
+        selection = api_selection(current.get('connectionName'))
+        if current.get('referencedKey') and not selection['currentName']:
+            selection['currentMessage'] = '当前 API 配置已变化，请重新选择连接。'
+            if require_route:
+                selection['referencedKey'] = current['referencedKey']
+        return selection
+    if require_identity:
+        # An explicit sign-out or a missing login file is distinct from an unreadable login.
+        has_login = current.get('authType') or (running is None and (home / 'auth.json').exists())
+        if ((has_login and not (current.get('email') or current.get('accountId')))
+                or len(matching_accounts(accounts, current)) > 1):
+            raise ValueError('无法确认 Codex 当前账户，已保留登录，请检查账户后重试。')
     return match_account(accounts, current, source)
 
 
@@ -192,14 +183,6 @@ def api_selection(name):
         saved = None
     return {'currentName': saved['name'] if saved else None, 'currentEmail': None,
             'currentIsAPI': True, 'currentMessage': '已选择自定义 API' if saved else '已选择外部 API'}
-
-
-def same_workspace_login(first, second, *, allow_missing_email=False):
-    if not first.get('accountId') or first['accountId'] != second.get('accountId'):
-        return False
-    if not first.get('email') or not second.get('email'):
-        return allow_missing_email
-    return first['email'].casefold() == second['email'].casefold()
 
 
 def matching_accounts(accounts, current):
@@ -252,24 +235,40 @@ def reset_card_action(name, account_id, token=None, retry=False):
         raise ValueError('此账户正在刷新或处理重置卡，请稍后再试。') from error
 
 
+def _update_local_config(mutator, *, backup=False, lock=True):
+    ctx = locked(wake.ROOT / '.local/state/config.lock') if lock else contextlib.nullcontext()
+    with ctx:
+        path = wake.ROOT / 'config/local.json'
+        local = json.loads(path.read_text()) if path.exists() else {}
+        if backup and path.exists():
+            backup_path = wake.ROOT / '.local/backups' / f'accounts-{uuid.uuid4().hex}.json'
+            backup_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            backup_path.write_bytes(path.read_bytes())
+            wake._prune_backups(backup_path.parent)
+        result = mutator(local)
+        wake.atomic_write(path, (json.dumps(local, indent=2) + '\n').encode())
+        return result
+
+
 def set_wake_time(value, disabled=None):
     values = value.split(',') if isinstance(value, str) else []
     if not 1 <= len(values) <= 2 or any(not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', t) for t in values):
         raise ValueError('时间必须为 24 小时制 HH:MM。')
     if len(set(values)) != len(values):
         raise ValueError('两个每日唤醒时段不能相同。')
-    with locked(wake.ROOT / '.local/state/config.lock'):
-        path = wake.ROOT / 'config/local.json'
+
+    def mutate(local):
         cfg = wake.config()
-        disabled = cfg.get('disabled_target_times', []) if disabled is None else disabled.split(',') if disabled else []
-        if any(t not in values for t in disabled):
+        next_disabled = cfg.get('disabled_target_times', []) if disabled is None else disabled.split(',') if disabled else []
+        if any(t not in values for t in next_disabled):
             raise ValueError('停用时段必须属于每日时段。')
-        local = json.loads(path.read_text()) if path.exists() else {}
-        local['target_time'] = sorted(values)[0]
-        local['target_times'] = sorted(values)
-        local['disabled_target_times'] = disabled
+        ordered = sorted(values)
+        local['target_time'] = ordered[0]
+        local['target_times'] = ordered
+        local['disabled_target_times'] = next_disabled
         local.setdefault('target_timezone', cfg['target_timezone'] if 'schedule' in local else 'system')
-        wake.atomic_write(path, (json.dumps(local, indent=2) + '\n').encode())
+
+    _update_local_config(mutate)
     report = power_schedule.sync(wake.config())
     return '定时已保存。' + ('' if report['synced'] else '\n' + report['message'])
 
@@ -357,8 +356,7 @@ def _read_api_model_restore_record(routing):
     return None, user
 
 
-def api_model_restore(routing, *, codex_home=None):
-    saved, user = _read_api_model_restore_record(routing)
+def _api_model_restore_from_record(saved, user, codex_home=None):
     if not saved:
         return {}
     restored = {}
@@ -371,9 +369,14 @@ def api_model_restore(routing, *, codex_home=None):
     return restored
 
 
-def official_model_settings(routing, *, codex_home=None, account=None):
-    restored = api_model_restore(routing, codex_home=codex_home)
+def api_model_restore(routing, *, codex_home=None):
     saved, user = _read_api_model_restore_record(routing)
+    return _api_model_restore_from_record(saved, user, codex_home=codex_home)
+
+
+def official_model_settings(routing, *, codex_home=None, account=None):
+    saved, user = _read_api_model_restore_record(routing)
+    restored = _api_model_restore_from_record(saved, user, codex_home=codex_home)
     before = saved['before'] if saved else {}
     effective_cfg = routing.get('config') or {}
     current_catalog = user.get('model_catalog_json') or effective_cfg.get('model_catalog_json')
@@ -417,24 +420,23 @@ def _cached_api_model_settings(cfg, connection):
         if not valid_api_model_catalog(cfg, catalog_path):
             continue
         try:
+            catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        try:
             applied = dict(json.loads(catalog_path.with_suffix('.restore').read_text())['applied'])
         except (OSError, ValueError, KeyError, TypeError):
-            try:
-                models = json.loads(catalog_path.read_text(encoding='utf-8')).get('models') or []
-                first_slug = next((m.get('slug') for m in models if isinstance(m, dict) and m.get('slug')), None)
-            except (OSError, ValueError):
-                first_slug = None
+            models = catalog.get('models') if isinstance(catalog, dict) else None
+            first_slug = next((m.get('slug') for m in (models or ()) if isinstance(m, dict) and m.get('slug')), None)
             if not first_slug:
                 continue
             applied = {'model': first_slug, 'model_reasoning_effort': None}
-        try:
-            catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
-            profile = {'catalog': catalog, 'model': applied['model']}
-            if applied.get('model_reasoning_effort'):
-                profile['model_reasoning_effort'] = applied['model_reasoning_effort']
-            return profile
-        except (OSError, ValueError, KeyError):
+        if 'model' not in applied:
             continue
+        profile = {'catalog': catalog, 'model': applied['model']}
+        if applied.get('model_reasoning_effort'):
+            profile['model_reasoning_effort'] = applied['model_reasoning_effort']
+        return profile
     return None
 
 
@@ -492,15 +494,45 @@ def prune_api_model_catalogs(connection, active_path):
                     path.unlink()
 
 
+def _subscription(accounts, name):
+    matches = [account for account in accounts if account['name'] == name]
+    if len(matches) != 1:
+        raise SwitchError('无法确定目标账户，请重新打开面板。')
+    return matches[0]
+
+
+@contextlib.contextmanager
+def locked_subscription(name):
+    # Always wait for an in-flight quota read before taking the shared switch lock.
+    # A refresh can rotate tokens, or the saved account may disappear while waiting.
+    before = _subscription(display_accounts(wake.config()), name)
+    owner = account_info(before)
+    lock = quota.cache_path(before).with_suffix('.lock')
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(_locked_wait(lock))
+            stack.enter_context(_locked_wait(wake.ROOT / '.local/state/switch.lock', timeout=2))
+        except BlockingIOError:
+            raise LoginBusy('账户正在刷新额度或切换登录，请稍后重试。') from None
+        accounts = display_accounts(wake.config())
+        selected = _subscription(accounts, name)
+        if quota.home_for(before) != quota.home_for(selected):
+            raise SwitchError('账户登录位置已改变，请重新打开面板。')
+        if owner.get('accountId') and not same_workspace_login(owner, account_info(selected), allow_missing_email=True):
+            raise SwitchError('账户登录已改变，请重新打开面板。')
+        yield accounts, selected
+
+
 def switch_account(name, default_home=None, client=None, reapply=False):
     """Select a saved provider or ChatGPT login while preserving scheduled accounts."""
     home = default_home or Path.home() / '.codex'
-    with locked(wake.ROOT / '.local/state/switch.lock'):
+    is_api = name and name.startswith(api_connections.NAME_PREFIX)
+    with (locked(wake.ROOT / '.local/state/switch.lock') if is_api else locked_subscription(name)) as subscription:
         cfg = wake.config()
         return_provider_path = wake.ROOT / '.local/state/chatgpt-provider.json'
         if client is None and default_home is None and live_session.socket_path().exists():
             raise SwitchError('请在 LimitArc 面板中切换运行中的 Codex。')
-        if name and name.startswith(api_connections.NAME_PREFIX):
+        if is_api:
             try:
                 connection = api_connections.find(wake.ROOT, name)
                 if connection is None:
@@ -532,27 +564,12 @@ def switch_account(name, default_home=None, client=None, reapply=False):
             return api_selection(name)
         if reapply:
             raise SwitchError('只能重新应用当前已选择的 API 配置。')
-        accounts = display_accounts(cfg)
-        matches = [account for account in accounts if account['name'] == name]
-        if len(matches) != 1:
-            raise SwitchError('无法确定要切换的账户，请重新打开面板。')
-        selected = matches[0]
-        try:
-            credentials = (quota.home_for(selected) / 'auth.json').read_bytes()
-            data, info = parse_login_credentials(credentials)
-        except (OSError, ValueError, AttributeError, TypeError):
-            raise SwitchError('账户登录信息不完整，请重新授权后切换。') from None
-        # Reject ambiguous identities before touching the shared login.
-        if current_account(accounts, quota.home_for(selected))['currentName'] != name:
-            raise SwitchError('多个账户使用相同登录，无法确定切换目标。')
+        accounts, selected = subscription
         target = home / 'auth.json'
-        home.mkdir(parents=True, exist_ok=True, mode=0o700)
         previous = target.read_bytes() if target.exists() else None
-        if previous != credentials:
-            if previous is not None:
-                backup = wake.ROOT / '.local/backups/default-auth-before-switch.json'
-                backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                wake.atomic_write(backup, previous)
+        credentials, data, info = switch_credentials(cfg, accounts, selected)
+        if previous is not None and previous != credentials:
+            wake.atomic_write(wake.ROOT / '.local/backups/default-auth-before-switch.json', previous)
         config_path = home / 'config.toml'
         with (config_call(cfg, home, client) if config_path.exists() else contextlib.nullcontext()) as call:
             original = codex_routing.read(call) if call else None
@@ -578,20 +595,28 @@ def switch_account(name, default_home=None, client=None, reapply=False):
             submitted_login = False
             try:
                 if client is not None:
-                    credentials, data = refresh_switch_credentials(cfg, selected, credentials, data, info)
-                    login = token_login(data, info)
+                    login = token_login(data, info, selected)
                     submitted_login = True
-                    client.call('account/login/start', login)
-                    selection = match_account(accounts, client.identity())
-                    if selection['currentName'] != name:
-                        raise SwitchError('Codex 尚未确认目标账户，请刷新后重试。')
-                if previous != credentials:
-                    wake.atomic_write(target, credentials)
+                    selection = verify_live_login(client, login, accounts, name)
+                try:
+                    current = target.read_bytes() if target.exists() else None
+                    if current != credentials:
+                        if current != previous:
+                            raise SwitchError('默认登录已被其他程序更改，已保留该登录，请刷新后重试。')
+                        wake.atomic_write(target, credentials)
+                except (OSError, SwitchError) as error:
+                    if selection is not None:
+                        reason = str(error) if isinstance(error, SwitchError) else '请检查文件权限和磁盘空间，重新打开 Codex 前请核对默认登录。'
+                        raise LiveLoginNotSaved(name, info, reason) from None
+                    raise
+            except LiveLoginNotSaved:
+                # Keep the verified live route and update its renewal owner in the bridge.
+                raise
             except (OSError, ValueError, KeyError):
                 if route is not None and route != original:
                     if submitted_login and not codex_routing.has_provider_credentials(original):
                         # The server may already hold ChatGPT tokens. Never route them to the old endpoint.
-                        raise SwitchError('未能验证 ChatGPT 登录，已保留官方连接。原 API 配置已备份，可在 CC Switch 中重新启用。') from None
+                        raise UnconfirmedLogin('未能验证 ChatGPT 登录，已保留官方连接。原 API 配置已备份，可在 CC Switch 中重新启用。') from None
                     try:
                         codex_routing.restore(call, original, route)
                     except (OSError, ValueError, KeyError):
@@ -602,30 +627,80 @@ def switch_account(name, default_home=None, client=None, reapply=False):
                 'quota': quota.snapshot(selected)}
 
 
-def refresh_switch_credentials(cfg, account, credentials, data, info):
-    # A saved login may have been idle beyond its access-token lifetime.
+def verify_live_login(client, login, accounts, name):
     try:
-        part = data['tokens']['access_token'].split('.')[1]
-        claims = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
-        expired = claims.get('exp', 0) <= dt.datetime.now(dt.timezone.utc).timestamp() + 60
-    except (IndexError, AttributeError, TypeError, ValueError):
-        raise SwitchError('账户登录信息无效，请重新授权。') from None
-    if not expired:
-        return credentials, data
-    with locked(quota.cache_path(account).with_suffix('.lock')):
-        quota.request(cfg, account, 'account/read', {'refreshToken': True}, timeout=7)
-        fresh = (quota.home_for(account) / 'auth.json').read_bytes()
-        updated, renewed_info = parse_login_credentials(fresh)
-    if not same_workspace_login(renewed_info, info):
+        client.call('account/login/start', login)
+    except OSError:
+        # Lost acknowledgement: check the server but never repeat the login.
+        pass
+    try:
+        selection = match_account(accounts, client.identity())
+    except (OSError, ValueError, KeyError):
+        raise UnconfirmedLogin('无法确认运行中的 Codex 登录，默认登录未更改，请刷新后核对。') from None
+    if selection['currentName'] != name:
+        raise UnconfirmedLogin('Codex 尚未确认目标账户，请刷新后重试。')
+    return selection
+
+
+def _access_expiry(data):
+    token = data['tokens']['access_token']
+    try:
+        expiry = jwt_claims(token)['exp']
+        if (all(re.fullmatch(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', data['tokens'][key])
+                for key in ('id_token', 'access_token')) and type(expiry) in (int, float)
+                and math.isfinite(expiry) and expiry > 0):
+            return expiry
+    except (IndexError, KeyError, TypeError, ValueError, OverflowError):
+        pass
+    raise SwitchError('账户登录信息无效，请重新授权。')
+
+
+def switch_credentials(cfg, accounts, account):
+    """Validate both offline and live selections while holding the account lock."""
+    path = quota.home_for(account) / 'auth.json'
+    try:
+        credentials = path.read_bytes()
+        data, info = parse_login_credentials(credentials)
+    except (OSError, ValueError, AttributeError, TypeError):
+        raise SwitchError('账户登录信息不完整，请重新授权后切换。') from None
+    if match_account(accounts, info)['currentName'] != account['name']:
+        raise SwitchError('多个账户使用相同登录，无法确定切换目标。')
+    if quota.read_cache(account).get('authRequired'):
+        raise SwitchError('账户登录已失效，请重新授权后切换。')
+    if _access_expiry(data) <= clock.time() + 60:
+        return renew_login(cfg, account, info)
+    return credentials, data, info
+
+
+def renew_login(cfg, account, info):
+    """Refresh the isolated login and validate its identity before publishing new tokens."""
+    quota.request(cfg, account, 'account/read', {'refreshToken': True}, timeout=7)
+    credentials = (quota.home_for(account) / 'auth.json').read_bytes()
+    data, renewed = parse_login_credentials(credentials)
+    if not same_workspace_login(renewed, info):
         raise SwitchError('账户登录已改变，请重新打开面板。')
-    return fresh, updated
+    if _access_expiry(data) <= clock.time():
+        raise SwitchError('账户登录已过期，请重新授权后切换。')
+    return credentials, data, renewed
 
 
-def token_login(data, info):
+def effective_plan(info, reading):
+    if reading.get('authRequired') or reading.get('subscriptionExpired'):
+        return None
+    plan = reading.get('planType')
+    # Older CLI versions can return the literal "unknown" for a newer tier.
+    # Only fall back across that result when the login still covers this term.
+    if plan is None or (plan == 'unknown' and (info.get('subscriptionActiveUntil') or 0) > clock.time()):
+        plan = info.get('planType')
+    return plan if plan_label(plan) else None
+
+
+def token_login(data, info, account):
     if not info['accountId']:
         raise SwitchError('登录缺少账户 ID，请重新授权。')
     return {'type': 'chatgptAuthTokens', 'accessToken': data['tokens']['access_token'],
-            'chatgptAccountId': info['accountId'], 'chatgptPlanType': info['plan'].lower() or None}
+            'chatgptAccountId': info['accountId'],
+            'chatgptPlanType': effective_plan(info, quota.snapshot(account, info=info))}
 
 
 def period_rows(cfg, time, now=None):
@@ -635,11 +710,10 @@ def period_rows(cfg, time, now=None):
     path = wake.ROOT / '.local/state/runs.sqlite3'
     rows = {}
     if path.exists():
-        with sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True) as db:
-            db.row_factory = sqlite3.Row
+        with open_sqlite_ro(path, row_factory=sqlite3.Row) as db:
             for occurrence in (legacy, slot):
                 rows.update((row['account'], dict(row)) for row in db.execute('SELECT * FROM runs WHERE occurrence=?', (occurrence,)))
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wake_retries'").fetchone():
+            if has_table(db, 'wake_retries'):
                 for row in db.execute('''SELECT r.*, t.source_occurrence FROM runs r JOIN wake_retries t
                         ON r.account=t.account AND r.occurrence=t.occurrence
                         WHERE t.parent_occurrence=? ORDER BY r.started,r.rowid''', (slot,)):
@@ -689,45 +763,25 @@ def today_status(cfg, now=None):
     day_key = day_targets[0].date().isoformat() if day_targets else ''
     due_mask = tuple(now >= t for t in day_targets)
     enabled_accounts = [a for a in cfg['accounts'] if a.get('enabled', True)]
-    can_cache = quota.read_cache is _ORIG_QUOTA_READ_CACHE
     cache_key = None
-    if can_cache:
-        runs_stamp = sqlite_stamp(wake.ROOT / '.local/state/runs.sqlite3')
+    if quota.read_cache is _ORIG_QUOTA_READ_CACHE:
         quota_stamps = tuple((a['name'], file_stamp(quota.cache_path(a))) for a in enabled_accounts)
         cache_key = (
-            str(wake.ROOT), runs_stamp, tuple(periods), tuple(disabled_times),
-            cfg['target_timezone'], day_key, due_mask, quota_stamps,
+            str(wake.ROOT), sqlite_stamp(wake.ROOT / '.local/state/runs.sqlite3'),
+            tuple(periods), tuple(disabled_times), cfg['target_timezone'], day_key, due_mask, quota_stamps,
         )
-        with _CACHE_LOCK:
-            cached = _TODAY_STATUS_CACHE.get(cache_key)
+        cached = _TODAY_STATUS_CACHE.get(cache_key)
         if cached is not None:
-            return {**cached, 'periods': [dict(p) for p in cached['periods']]}
-    results = []
-    for time, target_dt in zip(periods, day_targets):
-        if not scheduling.exists(target_dt):
-            result = {'state': 'skipped', 'text': '已跳过', 'details': time + ' · 当地时钟跳过此时段'}
-        elif time in disabled_times:
-            result = {'state': 'skipped', 'text': '已跳过', 'details': time + ' · 时段已停用'}
-        else:
-            result = period_status({**cfg, 'target_time': time, 'target_times': [time]}, now)
-        results.append({**result, 'time': time})
-    enabled = [r for r in results if r['state'] != 'skipped']
-    if not enabled_accounts:
-        enabled = []
-    done = sum(r['state'] == 'succeeded' for r in enabled)
-    if not enabled:
-        state = 'disabled'
-    else:
-        state = next((s for s in ['failed', 'unknown', 'running'] if any(r['state'] == s for r in enabled)),
-                     'succeeded' if done == len(enabled) else 'partial' if done else 'pending')
-    summary = {'state': state, 'text': f'今日完成 {done}/{len(enabled)}', 'completed': done, 'total': len(enabled),
-               'details': '按目标时区的今日统计；一个时段的所有启用账户请求成功才计为完成。\n' +
-                          '\n\n'.join(r['details'] for r in results), 'periods': results}
+            return cached
+    summary = aggregate_today_status(
+        periods, day_targets, disabled_times,
+        lambda t: period_status({**cfg, 'target_time': t, 'target_times': [t]}, now),
+        '按目标时区的今日统计；一个时段的所有启用账户请求成功才计为完成。',
+        exists_fn=scheduling.exists,
+        active_filter=lambda rows: [r for r in rows if r['state'] != 'skipped'] if enabled_accounts else [],
+    )
     if cache_key is not None:
-        with _CACHE_LOCK:
-            if len(_TODAY_STATUS_CACHE) >= 16:
-                _TODAY_STATUS_CACHE.clear()
-            _TODAY_STATUS_CACHE[cache_key] = {**summary, 'periods': [dict(p) for p in summary['periods']]}
+        return _TODAY_STATUS_CACHE.set(cache_key, summary)
     return summary
 
 
@@ -865,7 +919,7 @@ def fresh_wake_quota(cfg, account):
 
 def wake_action_preview(time=None):
     cfg = wake.config()
-    title = time + (' 早间唤醒' if time < '10:00' else ' 午间唤醒' if time < '15:00' else ' 定时唤醒') if time else '手动运行唤醒'
+    title = wake_slot_title(time) or '手动运行唤醒'
     effective_model, effective_effort = wake.resolve_wake_model(cfg)
     model_note = f'模型 {effective_model or "CLI 默认"} · 推理 {effective_effort}'
     details = [f'只对满足条件的账户发送最小 Codex 请求（{model_note}）；请求成功与额度窗口变化分别核验。']
@@ -914,7 +968,7 @@ def execute_wake_action(time=None, token=None):
                 previous = None
                 path = state / 'runs.sqlite3'
                 if path.exists():
-                    with sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True) as db:
+                    with open_sqlite_ro(path) as db:
                         previous = db.execute('SELECT status FROM runs WHERE account=? AND occurrence=?', (account['name'], occurrence)).fetchone()
                 if previous:
                     reason = '此操作已有执行记录，不重复发送请求'
@@ -966,10 +1020,9 @@ def wake_records():
             label = names.get(account['name']) or identity(account) or account['name']
             account_labels[account['name']] = label
     if path.exists():
-        with sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True) as db:
-            db.row_factory = sqlite3.Row
+        with open_sqlite_ro(path, row_factory=sqlite3.Row) as db:
             for row in db.execute('SELECT * FROM runs ORDER BY started DESC,rowid DESC LIMIT 30'):
-                kind = '手动' if row['occurrence'].startswith('manual-') else '重试' if row['occurrence'].startswith('retry-') else '定时'
+                kind = occurrence_kind_label(row['occurrence'])
                 account_id = row['account']
                 label = account_labels.get(account_id)
                 display = f'{label} ({account_id})' if label and label != account_id else account_id
@@ -998,10 +1051,9 @@ def codex_wake_model_summary(cfg):
         cfg.get('codex_wake_reasoning_effort'),
         tuple((item['slug'], item['displayName'], tuple(item['efforts']), item.get('priority')) for item in models),
     )
-    with _CACHE_LOCK:
-        cached = _WAKE_MODEL_SUMMARY_CACHE.get(summary_key)
+    cached = _WAKE_MODEL_SUMMARY_CACHE.get(summary_key)
     if cached is not None:
-        return dict(cached)
+        return cached
     effective_model, effective_effort = wake.resolve_wake_model(cfg, models=models)
     recommended_entry = wake.lightest_codex_model(models)
     recommended_model = recommended_entry['slug'] if recommended_entry else None
@@ -1025,11 +1077,7 @@ def codex_wake_model_summary(cfg):
             for item in models
         ],
     }
-    with _CACHE_LOCK:
-        if len(_WAKE_MODEL_SUMMARY_CACHE) >= 8:
-            _WAKE_MODEL_SUMMARY_CACHE.clear()
-        _WAKE_MODEL_SUMMARY_CACHE[summary_key] = result
-    return dict(result)
+    return _WAKE_MODEL_SUMMARY_CACHE.set(summary_key, result)
 
 
 def set_codex_wake_model(model='', effort=''):
@@ -1037,42 +1085,30 @@ def set_codex_wake_model(model='', effort=''):
     cleaned_effort = str(effort or '').strip().lower()
     if cleaned_effort and cleaned_effort not in wake.VALID_WAKE_REASONING_EFFORTS:
         raise ValueError(f'不支持的 Codex 推理强度：{cleaned_effort}')
-    with locked(wake.ROOT / '.local/state/config.lock'):
-        local_path = wake.ROOT / 'config/local.json'
-        extra = json.loads(local_path.read_text()) if local_path.exists() else {}
-        if cleaned_model:
-            extra['codex_wake_model'] = cleaned_model
-        else:
-            extra.pop('codex_wake_model', None)
-        if cleaned_effort:
-            extra['codex_wake_reasoning_effort'] = cleaned_effort
-        else:
-            extra.pop('codex_wake_reasoning_effort', None)
-        wake.atomic_write(local_path, (json.dumps(extra, indent=2) + '\n').encode())
-    fresh_cfg = wake.config()
-    return codex_wake_model_summary(fresh_cfg)
+
+    def mutate(extra):
+        for key, val in (('codex_wake_model', cleaned_model), ('codex_wake_reasoning_effort', cleaned_effort)):
+            if val:
+                extra[key] = val
+            else:
+                extra.pop(key, None)
+
+    _update_local_config(mutate)
+    return codex_wake_model_summary(wake.config())
 
 
 def _daily_agent_loaded():
     if subprocess.run is not _ORIG_SUBPROCESS_RUN:
-        agent = subprocess.run(['/bin/launchctl', 'print', f'gui/{os.getuid()}/{wake.LABEL}'],
-                               capture_output=True, timeout=5)
-        return agent.returncode == 0
-    plist_path = wake.daily_agent_path()
-    key = (wake.LABEL, file_stamp(plist_path))
+        return subprocess.run(['/bin/launchctl', 'print', f'gui/{os.getuid()}/{wake.LABEL}'],
+                              capture_output=True, timeout=5).returncode == 0
+    key = (wake.LABEL, file_stamp(wake.daily_agent_path()))
     now_mono = clock.monotonic()
-    with _CACHE_LOCK:
-        cached = _LAUNCHCTL_CACHE.get(key)
-    if cached is not None and now_mono < cached[0]:
-        return cached[1]
-    agent = subprocess.run(['/bin/launchctl', 'print', f'gui/{os.getuid()}/{wake.LABEL}'],
-                           capture_output=True, timeout=5)
-    loaded = agent.returncode == 0
-    with _CACHE_LOCK:
-        if len(_LAUNCHCTL_CACHE) >= 8:
-            _LAUNCHCTL_CACHE.clear()
-        _LAUNCHCTL_CACHE[key] = (now_mono + 10.0, loaded)
-    return loaded
+    cached = _LAUNCHCTL_CACHE.get_ttl(key, now_mono)
+    if cached is not None:
+        return cached
+    loaded = subprocess.run(['/bin/launchctl', 'print', f'gui/{os.getuid()}/{wake.LABEL}'],
+                            capture_output=True, timeout=5).returncode == 0
+    return _LAUNCHCTL_CACHE.set_ttl(key, loaded, 10.0, now_mono)
 
 
 def _latest_runs_map(account_names):
@@ -1083,13 +1119,12 @@ def _latest_runs_map(account_names):
     if stamp[0] is None:
         return {}
     key = (str(path), stamp, tuple(account_names))
-    with _CACHE_LOCK:
-        cached = _LATEST_RUNS_CACHE.get(key)
+    cached = _LATEST_RUNS_CACHE.get(key)
     if cached is not None:
-        return dict(cached)
+        return cached
     latest_runs = {}
     try:
-        with sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True) as db:
+        with open_sqlite_ro(path) as db:
             for name in account_names:
                 latest_runs[name] = db.execute(
                     'SELECT status,finished,started FROM runs WHERE account=? '
@@ -1097,11 +1132,21 @@ def _latest_runs_map(account_names):
                 ).fetchone()
     except sqlite3.Error:
         return {}
-    with _CACHE_LOCK:
-        if len(_LATEST_RUNS_CACHE) >= 8:
-            _LATEST_RUNS_CACHE.clear()
-        _LATEST_RUNS_CACHE[key] = dict(latest_runs)
-    return latest_runs
+    return _LATEST_RUNS_CACHE.set(key, latest_runs)
+
+
+def _account_card(account, state_label, active, banked_resets, *, fallback_email=None):
+    info = account_info(account)
+    email = info.get('email') if identity is _ORIG_IDENTITY else identity(account)
+    reading = quota.snapshot(account, info=info)
+    plan = plan_label(effective_plan(info, reading)) or '套餐待确认'
+    if reading.get('authRequired'):
+        plan = '需重新授权'
+    return {
+        'email': email or fallback_email, 'state': state_label, 'plan': plan,
+        'active': active, 'name': account['name'], 'quota': reading,
+        'bankedReset': banked_resets.snapshot(account), 'accountID': info.get('accountId'),
+    }, email
 
 
 def status():
@@ -1120,17 +1165,12 @@ def status():
                   'auth_failed': '登录失败', 'running': '执行中', 'unknown': '结果待确认'}
     for account in cfg['accounts']:
         name = account['name']
-        info = account_info(account)
-        email = info.get('email') if identity is _ORIG_IDENTITY else identity(account)
         configured_homes.add(account.get('codex_home'))
-        cards.append({'email': email or '登录身份待确认', 'state': '已启用每日请求' if account['enabled'] else '已停用', 'plan': info.get('plan', ''), 'active': account['enabled'], 'name': name, 'quota': quota.snapshot(account)})
-        cards[-1]['bankedReset'] = banked_resets.snapshot(account)
-        cards[-1]['accountID'] = info.get('accountId')
+        card, email = _account_card(account, '已启用每日请求' if account['enabled'] else '已停用',
+                                    account['enabled'], banked_resets, fallback_email='登录身份待确认')
+        cards.append(card)
         lines.append(f'已配置账户：{email or "登录身份待确认"}')
-        if not account.get('codex_home'):
-            lines.append('  跟随 CLI 当前登录账户（default）')
-        else:
-            lines.append(f'  独立登录账户（{name}）')
+        lines.append('  跟随 CLI 当前登录账户（default）' if not account.get('codex_home') else f'  独立登录账户（{name}）')
         row = latest_runs.get(name)
         lines.append(f'  最近执行：{run_labels.get(row[0], row[0])} · {row[1] or row[2]}' if row else '  尚无执行记录')
     auth_accounts = authorized_accounts()
@@ -1141,11 +1181,8 @@ def status():
             all_homes.add(resolved_home)
         if str(resolved_home) in configured_homes:
             continue
-        info = account_info(account)
-        email = info.get('email') if identity is _ORIG_IDENTITY else identity(account)
-        cards.append({'email': email, 'state': '已授权 · 待启用每日请求', 'plan': info.get('plan', ''), 'active': False, 'name': account['name'], 'quota': quota.snapshot(account)})
-        cards[-1]['bankedReset'] = banked_resets.snapshot(account)
-        cards[-1]['accountID'] = info.get('accountId')
+        card, _ = _account_card(account, '已授权 · 待启用每日请求', False, banked_resets)
+        cards.append(card)
     try:
         display_names = read_display_names()
     except (OSError, ValueError):
@@ -1186,47 +1223,41 @@ def authorized_accounts():
     use_cache = identity is _ORIG_IDENTITY and account_info is _ORIG_ACCOUNT_INFO
     if use_cache:
         cache_key = (str(folder), folder_stamp)
-        with _CACHE_LOCK:
-            cached = _AUTH_ACCOUNTS_CACHE.get(cache_key)
+        cached = _AUTH_ACCOUNTS_CACHE.get(cache_key)
         if cached is not None:
             entries, result = cached
             if all(file_stamp(authz) == st_authz and file_stamp(auth) == st_auth
                    for authz, st_authz, auth, st_auth in entries):
                 return [dict(a) for a in result]
-    accounts = []
-    entries = []
+    accounts, entries = [], []
     if folder.exists():
         for home in sorted(folder.iterdir()):
             if home.is_dir():
-                authz_path = home / 'authorized.json'
-                st_authz = file_stamp(authz_path)
-                auth_path = home / 'auth.json'
-                st_auth = file_stamp(auth_path)
+                authz_path, auth_path = home / 'authorized.json', home / 'auth.json'
+                st_authz, st_auth = file_stamp(authz_path), file_stamp(auth_path)
                 entries.append((str(authz_path), st_authz, str(auth_path), st_auth))
                 if st_authz is not None:
                     account = {'name': home.name, 'codex_home': str(home.relative_to(wake.ROOT))}
                     if identity(account):
                         accounts.append(account)
     if use_cache:
-        with _CACHE_LOCK:
-            if len(_AUTH_ACCOUNTS_CACHE) >= 8:
-                _AUTH_ACCOUNTS_CACHE.clear()
-            _AUTH_ACCOUNTS_CACHE[(str(folder), folder_stamp)] = (tuple(entries), tuple(dict(a) for a in accounts))
+        _AUTH_ACCOUNTS_CACHE.set((str(folder), folder_stamp), (tuple(entries), tuple(dict(a) for a in accounts)))
     return accounts
 
 
 @contextlib.contextmanager
 def _locked_wait(path, timeout=10.0, interval=0.05):
     deadline = clock.monotonic() + timeout
-    while True:
-        try:
-            with locked(path):
-                yield
-                return
-        except BlockingIOError:
-            if clock.monotonic() >= deadline:
-                raise
-            clock.sleep(min(interval, max(0.0, deadline - clock.monotonic())))
+    with contextlib.ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(locked(path))
+                break
+            except BlockingIOError:
+                if clock.monotonic() >= deadline:
+                    raise
+                clock.sleep(min(interval, max(0.0, deadline - clock.monotonic())))
+        yield
 
 
 def _update_existing_account_credentials(existing, credentials, info):
@@ -1287,7 +1318,17 @@ def add_account():
         return f'已授权并启用 {email}。'
 
 
-def add_api_connection(stream):
+def _shared_task_status():
+    if not live_session.socket_path().exists():
+        return 'idle'
+    try:
+        with live_session.Client(timeout=1) as reader:
+            return 'active' if reader.has_active_thread() else 'idle'
+    except (OSError, ValueError, KeyError):
+        return 'unknown'
+
+
+def add_api_connection(stream, *, preview=False, revision='', tasks_confirmed=False):
     try:
         payload = stream.read(16385)
         if len(payload) > 16384:
@@ -1297,13 +1338,18 @@ def add_api_connection(stream):
             raise ValueError()
     except (TypeError, ValueError):
         raise ValueError('无法读取 API 地址和密钥，请重新输入。') from None
-    return api_connections.add(wake.ROOT, data['url'], data['key'], data.get('displayName', ''))
+    args = (wake.ROOT, data['url'], data['key'], data.get('displayName', ''))
+    if preview:
+        result = api_connections.preview_add(*args)
+        result['taskStatus'] = _shared_task_status()
+        return result
+    if revision and not tasks_confirmed and _shared_task_status() != 'idle':
+        raise ValueError('Codex 任务状态已变化，尚未保存密钥。请重新确认后再保存。')
+    return api_connections.add(*args, expected_revision=revision)
 
 
 def set_account_enabled(name, enabled):
-    with locked(wake.ROOT / '.local/state/config.lock'):
-        local = wake.ROOT / 'config/local.json'
-        extra = json.loads(local.read_text()) if local.exists() else {}
+    def mutate(extra):
         accounts = extra.get('accounts', [])
         selected = next((a for a in accounts if a['name'] == name), None)
         if selected is None:
@@ -1319,26 +1365,19 @@ def set_account_enabled(name, enabled):
         for account in accounts:
             account.setdefault('enabled', True)
         extra['accounts'] = accounts
-        wake.atomic_write(local, (json.dumps(extra, indent=2) + '\n').encode())
+
+    _update_local_config(mutate)
     return '账户已启用。' if enabled else '账户已停用。'
 
 
 def enable_accounts():
-    with locked(wake.ROOT / '.local/state/setup.lock'), locked(wake.ROOT / '.local/state/config.lock'):
+    with locked(wake.ROOT / '.local/state/setup.lock'):
         accounts = authorized_accounts()
         if not 1 <= len(accounts) <= wake.MAX_ACCOUNTS:
             raise ValueError('请先添加至少一个账户。')
-        local = wake.ROOT / 'config/local.json'
-        extra = json.loads(local.read_text()) if local.exists() else {}
-        if local.exists():
-            backup = wake.ROOT / '.local/backups' / f'accounts-{uuid.uuid4().hex}.json'
-            backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            backup.write_bytes(local.read_bytes())
-            wake._prune_backups(backup.parent)
         for account in accounts:
             account.setdefault('enabled', True)
-        extra['accounts'] = accounts
-        wake.atomic_write(local, (json.dumps(extra, indent=2) + '\n').encode())
+        _update_local_config(lambda extra: extra.__setitem__('accounts', accounts), backup=True)
         return '已授权账户已启用每日请求。'
 
 
@@ -1346,33 +1385,22 @@ def remove_account(name):
     if not isinstance(name, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,40}', name):
         raise ValueError('无效的账户标识。')
     try:
-        with locked(wake.ROOT / '.local/state/setup.lock'), locked(wake.ROOT / '.local/state/switch.lock'), locked(wake.ROOT / '.local/state/config.lock'):
-            cfg = wake.config()
-            all_accounts = display_accounts(cfg)
-            target = next((a for a in all_accounts if a['name'] == name), None)
-            if target is None:
-                raise ValueError('找不到要移除的账户。')
-            curr = current_account(all_accounts)
+        with locked(wake.ROOT / '.local/state/setup.lock'), locked_subscription(name) as (all_accounts, target), \
+                locked(wake.ROOT / '.local/state/config.lock'):
+            curr = current_account(all_accounts, require_identity=True)
             other_total = len([a for a in all_accounts if a['name'] != name]) + len(api_connections.list_connections(wake.ROOT))
             if not curr.get('currentIsAPI') and curr.get('currentName') == name and other_total > 0:
                 raise ValueError('该账号当前正在 Codex 中使用，请先切换到其他账号或 API 后再移除。')
 
-            local = wake.ROOT / 'config/local.json'
-            extra = json.loads(local.read_text()) if local.exists() else {}
-            if local.exists():
-                backup = wake.ROOT / '.local/backups' / f'accounts-{uuid.uuid4().hex}.json'
-                backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                backup.write_bytes(local.read_bytes())
-                wake._prune_backups(backup.parent)
-            configured = extra.get('accounts', [])
-            extra['accounts'] = [a for a in configured if a.get('name') != name]
-            wake.atomic_write(local, (json.dumps(extra, indent=2) + '\n').encode())
+            _update_local_config(
+                lambda extra: extra.__setitem__('accounts', [a for a in extra.get('accounts', []) if a.get('name') != name]),
+                backup=True, lock=False,
+            )
 
             qpath = quota.cache_path(target)
             with contextlib.suppress(OSError):
                 qpath.unlink(missing_ok=True)
-            with contextlib.suppress(OSError):
-                qpath.with_suffix('.lock').unlink(missing_ok=True)
+            # Keep the lock inode stable for refreshes already waiting on this account.
             bpath = wake.ROOT / '.local/banked-resets' / qpath.name
             with contextlib.suppress(OSError):
                 bpath.unlink(missing_ok=True)
@@ -1418,6 +1446,8 @@ def remove_api_connection(name):
             if not any(c['name'] == name for c in apis):
                 raise ValueError('找不到已保存的 API 连接。')
             curr = current_account(all_accounts, require_route=True)
+            if curr.get('referencedKey') == name:
+                raise ValueError('当前 Codex 配置仍引用此密钥，请先切换连接再移除。')
             if curr.get('currentIsAPI') and curr.get('currentName') == name:
                 if all_accounts or len(apis) > 1 or live_session.socket_path().exists():
                     raise ValueError('该 API 当前正在 Codex 中使用，请先切换到其他账号或关闭运行中的 Codex 后再移除。')
@@ -1463,15 +1493,106 @@ class _SilentArgumentParser(argparse.ArgumentParser):
         raise _DaemonParseError(message or '')
 
 
+def _json_out(value, *, ensure_ascii=False):
+    return json.dumps(value, ensure_ascii=ensure_ascii)
+
+
+def _handle_agy_wake_toggle(args):
+    if args.enable == args.disable:
+        raise ValueError('请指定要更新的 Antigravity 自动唤醒启用状态。')
+    return _json_out(agy_wake.set_wake_toggle(wake.ROOT, args.account_id or agy_wake.CURRENT_ACCOUNT_ID, args.enable, args.pool))
+
+
+def _handle_agy_wake_model(args):
+    if not args.pool:
+        raise ValueError('请指定要更新的 Antigravity 模型池。')
+    return _json_out(agy_wake.set_pool_model(wake.ROOT, args.pool, args.model, args.account_id or agy_wake.CURRENT_ACCOUNT_ID))
+
+
+def _handle_agy_wake_models(_args):
+    agy_wake.refresh_models_cache(wake.ROOT)
+    return _json_out(agy_wake.ui_snapshot(wake.ROOT, wake.config()))
+
+
+def _handle_api_response_health(args):
+    connections = api_connections.list_connections(wake.ROOT)
+    if args.cached_cursor:
+        return json.dumps(api_response_health.read_cached_incremental(wake.ROOT, connections))
+    if args.incremental:
+        return json.dumps(api_response_health.read_incremental(connections, json.load(sys.stdin)))
+    return json.dumps(api_response_health.read_observations(connections))
+
+
+def _handle_banked_reset(args):
+    if args.reset_card == 'preview':
+        return _json_out(reset_card_action(args.account, args.account_id))
+    if args.reset_card == 'confirm' and args.token:
+        return _json_out(reset_card_action(args.account, args.account_id, args.token, args.retry))
+    raise ValueError('请先检查卡片并确认使用。')
+
+
+def _handle_quota_refresh(args):
+    refresh_quotas(wake.config(), force=args.force, current_only=args.action == 'quota-current',
+                   visible_accounts=args.visible_account)
+    return _json_out(status())
+
+
+def _handle_account_toggle(args):
+    msg = set_account_enabled(args.account, args.action == 'account-on')
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        power_schedule.sync(wake.config(), backoff_seconds=3600)
+    return msg
+
+
+def _handle_usage_stats(args):
+    summary = usage_stats.summarize(days=args.days)
+    return _json_out(summary) if args.json else usage_stats.format_report(summary)
+
+
+_ACTION_HANDLERS = {
+    'status': lambda _a: _json_out(status()),
+    'agy-wake-toggle': _handle_agy_wake_toggle,
+    'agy-wake-model': _handle_agy_wake_model,
+    'agy-wake-models': _handle_agy_wake_models,
+    'agy-wake-preview': lambda a: _json_out(agy_wake.wake_preview(wake.ROOT, wake.config(), a.time)),
+    'agy-wake-execute': lambda a: _json_out(agy_wake.wake_execute(wake.ROOT, wake.config(), a.time, a.token)),
+    'agy-wake-records': lambda _a: agy_wake.wake_records(wake.ROOT, wake.config()),
+    'agy-execution-details': lambda a: agy_wake.execution_details(wake.ROOT, wake.config(), a.time),
+    'api-response-health': _handle_api_response_health,
+    'emerald-check': lambda a: json.dumps(emerald_health.check(wake.ROOT, a.account)),
+    'banked-reset': _handle_banked_reset,
+    'execution-details': lambda a: execution_details(a.time),
+    'usage-stats': _handle_usage_stats,
+    'wake-records': lambda _a: wake_records(),
+    'wake-preview': lambda a: _json_out(wake_action_preview(a.time)),
+    'wake-execute': lambda a: _json_out(execute_wake_action(a.time, a.token)),
+    'wake-now': lambda a: _json_out(execute_wake_action(None, a.token)),
+    'schedule-set': lambda a: set_wake_time(a.time, a.disabled),
+    'codex-wake-model': lambda a: _json_out(set_codex_wake_model(a.model or '', a.effort or '')),
+    'account-switch': lambda a: _json_out(switch_account(a.account)),
+    'account-rename': lambda a: _json_out(set_account_display_name(a.account, a.display_name)),
+    'account-remove': lambda a: _json_out(remove_account(a.account)),
+    'quota-refresh': _handle_quota_refresh,
+    'quota-current': _handle_quota_refresh,
+    'account-on': _handle_account_toggle,
+    'account-off': _handle_account_toggle,
+    'add': lambda _a: add_account(),
+    'setup': lambda _a: add_account(),  # Keep the old setup command as an alias for portable sign-in.
+    'api-preview': lambda _a: _json_out(add_api_connection(sys.stdin.buffer, preview=True)),
+    'api-add': lambda a: _json_out(add_api_connection(sys.stdin.buffer, revision=a.token or '',
+                                                      tasks_confirmed=a.tasks_confirmed)),
+    'api-rename': lambda a: _json_out(api_connections.rename(wake.ROOT, a.account, a.display_name)),
+    'api-probe-config': lambda a: _json_out(api_connections.set_probe_config(wake.ROOT, a.account, a.probe_model or '', a.probe_effort or '')),
+    'api-remove': lambda a: _json_out(remove_api_connection(a.account)),
+    'login-on': lambda _a: login_startup.set_enabled(True),
+    'login-off': lambda _a: login_startup.set_enabled(False),
+    'enable': lambda _a: enable_accounts(),
+}
+
+
 def build_parser(parser_cls=argparse.ArgumentParser):
     parser = parser_cls()
-    parser.add_argument('action', choices=[
-        'daemon', 'status', 'api-response-health', 'emerald-check', 'setup', 'add', 'api-add', 'api-rename', 'api-probe-config', 'api-remove',
-        'enable', 'login-on', 'login-off', 'account-on', 'account-off', 'account-rename', 'account-remove', 'banked-reset',
-        'quota-refresh', 'quota-current', 'account-switch', 'wake-now', 'wake-preview', 'wake-execute',
-        'wake-records', 'schedule-set', 'codex-wake-model', 'execution-details', 'usage-stats',
-        'agy-wake-toggle', 'agy-wake-model', 'agy-wake-models', 'agy-wake-preview', 'agy-wake-execute', 'agy-wake-records', 'agy-execution-details',
-    ])
+    parser.add_argument('action', choices=['daemon', *_ACTION_HANDLERS])
     parser.add_argument('--account')
     parser.add_argument('--visible-account', action='append', default=[])
     parser.add_argument('--display-name')
@@ -1483,6 +1604,7 @@ def build_parser(parser_cls=argparse.ArgumentParser):
     parser.add_argument('--time')
     parser.add_argument('--disabled')
     parser.add_argument('--token')
+    parser.add_argument('--tasks-confirmed', action='store_true')
     parser.add_argument('--account-id')
     parser.add_argument('--pool')
     parser.add_argument('--enable', action='store_true')
@@ -1500,106 +1622,7 @@ _DAEMON_PARSER = build_parser(_SilentArgumentParser)
 
 
 def dispatch_action(args):
-    if args.action == 'status':
-        return json.dumps(status(), ensure_ascii=False)
-    if args.action == 'agy-wake-toggle':
-        if args.enable == args.disable:
-            raise ValueError('请指定要更新的 Antigravity 自动唤醒启用状态。')
-        return json.dumps(
-            agy_wake.set_wake_toggle(wake.ROOT, args.account_id or agy_wake.CURRENT_ACCOUNT_ID, args.enable, args.pool),
-            ensure_ascii=False,
-        )
-    if args.action == 'agy-wake-model':
-        if not args.pool:
-            raise ValueError('请指定要更新的 Antigravity 模型池。')
-        return json.dumps(
-            agy_wake.set_pool_model(
-                wake.ROOT, args.pool, args.model, args.account_id or agy_wake.CURRENT_ACCOUNT_ID,
-            ),
-            ensure_ascii=False,
-        )
-    if args.action == 'agy-wake-models':
-        agy_wake.refresh_models_cache(wake.ROOT)
-        return json.dumps(agy_wake.ui_snapshot(wake.ROOT, wake.config()), ensure_ascii=False)
-    if args.action == 'agy-wake-preview':
-        return json.dumps(agy_wake.wake_preview(wake.ROOT, wake.config(), args.time), ensure_ascii=False)
-    if args.action == 'agy-wake-execute':
-        return json.dumps(agy_wake.wake_execute(wake.ROOT, wake.config(), args.time, args.token), ensure_ascii=False)
-    if args.action == 'agy-wake-records':
-        return agy_wake.wake_records(wake.ROOT, wake.config())
-    if args.action == 'agy-execution-details':
-        return agy_wake.execution_details(wake.ROOT, wake.config(), args.time)
-    if args.action == 'api-response-health':
-        connections = api_connections.list_connections(wake.ROOT)
-        if args.cached_cursor:
-            return json.dumps(api_response_health.read_cached_incremental(wake.ROOT, connections))
-        if args.incremental:
-            return json.dumps(api_response_health.read_incremental(connections, json.load(sys.stdin)))
-        return json.dumps(api_response_health.read_observations(connections))
-    if args.action == 'emerald-check':
-        return json.dumps(emerald_health.check(wake.ROOT, args.account))
-    if args.action == 'banked-reset':
-        if args.reset_card == 'preview':
-            result = reset_card_action(args.account, args.account_id)
-        elif args.reset_card == 'confirm' and args.token:
-            result = reset_card_action(args.account, args.account_id, args.token, args.retry)
-        else:
-            raise ValueError('请先检查卡片并确认使用。')
-        return json.dumps(result, ensure_ascii=False)
-    if args.action == 'execution-details':
-        return execution_details(args.time)
-    if args.action == 'usage-stats':
-        summary = usage_stats.summarize(days=args.days)
-        if args.json:
-            return json.dumps(summary, ensure_ascii=False)
-        return usage_stats.format_report(summary)
-    if args.action == 'wake-records':
-        return wake_records()
-    if args.action == 'wake-preview':
-        return json.dumps(wake_action_preview(args.time), ensure_ascii=False)
-    if args.action == 'wake-execute':
-        return json.dumps(execute_wake_action(args.time, args.token), ensure_ascii=False)
-    if args.action == 'schedule-set':
-        return set_wake_time(args.time, args.disabled)
-    if args.action == 'codex-wake-model':
-        return json.dumps(set_codex_wake_model(args.model or '', args.effort or ''), ensure_ascii=False)
-    if args.action == 'wake-now':
-        return json.dumps(execute_wake_action(None, args.token), ensure_ascii=False)
-    if args.action == 'account-switch':
-        return json.dumps(switch_account(args.account), ensure_ascii=False)
-    if args.action == 'account-rename':
-        return json.dumps(set_account_display_name(args.account, args.display_name), ensure_ascii=False)
-    if args.action == 'account-remove':
-        return json.dumps(remove_account(args.account), ensure_ascii=False)
-    if args.action in ('quota-refresh', 'quota-current'):
-        cfg = wake.config()
-        refresh_quotas(cfg, force=args.force, current_only=args.action == 'quota-current',
-                       visible_accounts=args.visible_account)
-        return json.dumps(status(), ensure_ascii=False)
-    if args.action in ('account-on', 'account-off'):
-        msg = set_account_enabled(args.account, args.action == 'account-on')
-        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-            power_schedule.sync(wake.config(), backoff_seconds=3600)
-        return msg
-    if args.action == 'add':
-        return add_account()
-    if args.action == 'api-add':
-        return json.dumps(add_api_connection(sys.stdin.buffer), ensure_ascii=False)
-    if args.action == 'api-rename':
-        return json.dumps(api_connections.rename(wake.ROOT, args.account, args.display_name), ensure_ascii=False)
-    if args.action == 'api-probe-config':
-        return json.dumps(
-            api_connections.set_probe_config(wake.ROOT, args.account, args.probe_model or '', args.probe_effort or ''),
-            ensure_ascii=False,
-        )
-    if args.action == 'api-remove':
-        return json.dumps(remove_api_connection(args.account), ensure_ascii=False)
-    if args.action in ('login-on', 'login-off'):
-        return login_startup.set_enabled(args.action == 'login-on')
-    if args.action == 'enable':
-        return enable_accounts()
-    return add_account()  # Keep the old setup command as an alias for portable sign-in.
-    return None
+    return _ACTION_HANDLERS[args.action](args)
 
 
 def handle_daemon_request(request):
@@ -1636,7 +1659,7 @@ def serve_daemon(stream=None, out=None):
     stream = sys.stdin if stream is None else stream
     out = sys.stdout if out is None else out
     write_lock = threading.Lock()
-    live_session.enable_identity_cache(True)
+    live_session.enable_client_reuse()
     def _process(request):
         reply = handle_daemon_request(request)
         encoded = json.dumps(reply, ensure_ascii=False) + '\n'

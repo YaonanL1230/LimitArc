@@ -64,7 +64,7 @@ private final class MenuTestClock: @unchecked Sendable {
     let fixture = PopoverFixture(host: menu.panelHost)
     defer { fixture.close() }
 
-    assert(MenuApp.antigravityPollInterval == 900)
+    assert(menu.antigravityPollMinutes == 15)
     // Enable background polling inside this test fixture (manual-only is now the default).
     preferences.set(false, forKey: "antigravityManualRefreshOnly")
     menu.pollAntigravityQuota()
@@ -200,7 +200,21 @@ private final class MenuTestClock: @unchecked Sendable {
     // Manual-only mode is the default: automatic poll skips until background polling is enabled.
     assert(menu.antigravityManualRefreshOnly)
     menu.openSettings(section: .general)
-    assert(menu.accountManagerModel?.antigravityAutoPoll == false)
+    let settings = menu.accountManagerModel!
+    assert(!settings.antigravityAutoPoll && settings.antigravityPollMinutes == 15)
+    menu.scheduleCodexPollTimer()
+    let originalTimer = menu.codexPollTimer!
+    assert(settings.codexPollSeconds == 30 && originalTimer.timeInterval == 30)
+    settings.onSetCodexPollSeconds?(137)
+    assert(!originalTimer.isValid && menu.codexPollTimer?.timeInterval == 137)
+    settings.onSetCodexPollSeconds?(0)
+    assert(settings.codexPollSeconds == 137)
+    defer { menu.codexPollTimer?.invalidate() }
+    settings.onSetAntigravityPollMinutes?(5)
+    assert(settings.antigravityPollMinutes == 5 && menu.antigravityManualRefreshOnly)
+    assert(menu.nextScheduledAntigravityPollDate == nil)
+    let reopened = MenuApp(preferences: freshPreferences)
+    assert(reopened.codexPollSeconds == 137 && reopened.antigravityPollMinutes == 5 && reopened.antigravityManualRefreshOnly)
     menu.accountManagerWindow?.close()
     fixture.show()
     try await waitForMenu { fixture.host.popover.isShown && fixture.moreButtonFrame != nil }
@@ -225,7 +239,18 @@ private final class MenuTestClock: @unchecked Sendable {
     menu.setAntigravityAutoPoll(true)
     assert(!freshPreferences.bool(forKey: "antigravityManualRefreshOnly"))
     assert(menu.accountManagerModel?.antigravityAutoPoll == true)
-    quotaClock.advance(900)
+    try await waitForMenu { menu.nextScheduledAntigravityPollDate == firstFetch?.addingTimeInterval(5 * 60) }
+    settings.onSetAntigravityPollMinutes?(31)
+    try await waitForMenu { menu.nextScheduledAntigravityPollDate == firstFetch?.addingTimeInterval(31 * 60) }
+    settings.onSetAntigravityPollMinutes?(2)
+    settings.onSetAntigravityPollMinutes?(-1)
+    try await waitForMenu { menu.nextScheduledAntigravityPollDate == firstFetch?.addingTimeInterval(2 * 60) }
+    assert(settings.codexPollSeconds == 137 && settings.antigravityPollMinutes == 2)
+    quotaClock.advance(84) // 35 seconds already elapsed since the manual reading.
+    menu.pollAntigravityQuota()
+    try await waitForMenu { menu.antigravityRefreshTask == nil }
+    assert((try? String(contentsOf: callsFile, encoding: .utf8)) == "usage\n")
+    quotaClock.advance(1)
     menu.pollAntigravityQuota()
     try await waitForMenu { menu.antigravityRefreshTask == nil && (try? String(contentsOf: callsFile, encoding: .utf8)) == "usage\nusage\n" }
     menu.setAntigravityAutoPoll(false)
@@ -257,7 +282,7 @@ private final class MenuTestClock: @unchecked Sendable {
     try await checkAntigravityAccountEnrollmentIsolation(codex: codex, sampleGroups: menu.antigravityState?.snapshot?.groups ?? [])
     try await checkAntigravitySwitchDesktopRelaunch(codex: codex)
 
-    // Subscription tier badge renders only when reported.
+    // Only usable, account-bound snapshots supply the subscription name.
     let proSnapshot = AntigravityQuotaSnapshot(
         accountID: AntigravityQuotaSnapshot.currentAccountID,
         groups: menu.antigravityState?.snapshot?.groups ?? [],
@@ -266,6 +291,19 @@ private final class MenuTestClock: @unchecked Sendable {
     )
     let proState = AntigravityQuotaState(status: .success, snapshot: proSnapshot, isStale: false, lastError: nil, retryAt: nil)
     assert(AntigravityQuotaPresentation(state: proState, isRefreshing: false).subscriptionTierLabel == "Pro")
+    let signedOut = AntigravityQuotaState(status: .authenticationRequired, snapshot: proSnapshot, isStale: true,
+                                          lastError: .authenticationRequired, retryAt: nil)
+    assert(AntigravityQuotaPresentation(state: signedOut, isRefreshing: false).subscriptionTierLabel == nil)
+    for tier in ["Google AI Pro", "Google AI Ultra"] {
+        var cached = proSnapshot
+        cached.subscriptionTier = tier
+        let timedOut = AntigravityQuotaState(status: .stale, snapshot: cached, isStale: true,
+                                             lastError: .timedOut, retryAt: nil)
+        assert(timedOut.usableSnapshot != nil)
+        assert(AntigravityQuotaPresentation(state: timedOut, isRefreshing: false).subscriptionTierLabel == nil)
+    }
+    assert(AntigravityQuotaPresentation.formattedTierLabel("Google AI Ultra") == "Ultra")
+    assert(AntigravityQuotaPresentation.formattedTierLabel("free") == "Free")
     let tierlessState = AntigravityQuotaState(
         status: .success,
         snapshot: AntigravityQuotaSnapshot(accountID: AntigravityQuotaSnapshot.currentAccountID, groups: proSnapshot.groups, fetchedAt: quotaClock.now()),
@@ -673,6 +711,19 @@ private final class MenuTestClock: @unchecked Sendable {
     assert(keychain.quotaReads == 3 && menu.antigravityState?.snapshot?.profileID == idB,
            "An account that already has a stable identity can use its verified cached quota on switch")
 
+    // A login change outside LimitArc leaves the registry pointing at B until a switch or enrollment.
+    try keychain.writeCredential(blobA)
+    menu.refreshAntigravityQuota(force: true)
+    try await waitForMenu { menu.antigravityRefreshTask == nil }
+    assert(menu.antigravityState?.usableSnapshot?.isUnlinked == true)
+    assert(!manager.antigravityItems.contains(where: \.isCurrent) && manager.activeAntigravityTitle == nil)
+    assert(!menu.panelModel.data.quickSwitchChoices(for: .antigravity).contains(where: \.current))
+    state.running = false
+    let switchBack = menu.performAntigravityAccountSwitch(idB, hooks: state.makeHooks())
+    assert(switchBack != nil)
+    await switchBack?.value
+    assert(keychain.stored == blobB && manager.antigravityItems.first(where: \.isCurrent)?.id == idB)
+
     print("Antigravity desktop relaunch switch checks passed.")
 }
 
@@ -813,6 +864,27 @@ private final class MenuTestClock: @unchecked Sendable {
     model.data.antigravityState = state(gemini: 1, claude: 1)
     try await Task.sleep(for: .milliseconds(80))
     assert(abs(documentHeight - height()) < 1, "Full quota does not hide a row's reset time")
+    // A weekly-only response should render a single quota row even if an empty second pool is present.
+    let sparseGroups = groups.map { group in
+        let weeklyBuckets = group.buckets.filter { group.id == groups[0].id && $0.window == "weekly" }
+        return AntigravityQuotaGroup(id: group.id, name: group.name, description: nil, buckets: weeklyBuckets)
+    }
+    model.data.antigravityState = .init(status: .success, snapshot: .init(groups: sparseGroups, fetchedAt: fetchedAt),
+                                        isStale: false, lastError: nil, retryAt: nil)
+    try await waitForMenu { height() > 30 && height() < documentHeight - 15 }
+    let weeklyOnly = model.data.antigravityQuota(.gemini, now: fetchedAt)
+    assert(weeklyOnly.reportedPeriods == [.weekly] && weeklyOnly.reportedSummary == "每周 45%")
+    assert(model.data.antigravityQuota(.claudeGPT, now: fetchedAt).readings.isEmpty)
+    let otherID = AntigravityQuotaGroup.ID(name: "Another model", occurrence: 0)
+    let monthly = AntigravityQuotaBucket(id: .init(group: otherID, bucketID: "monthly", occurrence: 0),
+                                        name: nil, window: "monthly", remainingFraction: 0.07, resetTime: nil)
+    let other = AntigravityQuotaGroup(id: otherID, name: otherID.name, description: nil, buckets: [monthly])
+    model.data.antigravityState = .init(status: .success, snapshot: .init(groups: sparseGroups + [other], fetchedAt: fetchedAt),
+                                        isStale: false, lastError: nil, retryAt: nil)
+    let otherQuota = PopoverQuotaPair(group: other, fetchedAt: fetchedAt, now: fetchedAt)
+    assert(otherQuota.reportedPeriods.isEmpty && otherQuota.reportedSummary == "每月 7%")
+    assert(abs((model.data.lowestQuota(for: .antigravity, now: fetchedAt).percent ?? 0) - 7) < 0.00001)
+    try await waitForMenu { fixture.view.bounds.width == 303 && height() > documentHeight }
     print("Antigravity layout passed: compact icon-led pool sections and per-row reset times at 368 and 303 pt.")
 
     let full = QuotaWindow(minutes: 300, remainingPercent: 100, resetsAt: nil)

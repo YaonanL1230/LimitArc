@@ -1,6 +1,6 @@
 """Read account limits through Codex app-server; never start a model turn."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import json
 import math
@@ -11,22 +11,22 @@ import re
 import subprocess
 import sqlite3
 import datetime as dt
-import threading
 import time
 
+import codex_auth
 import wake
 from app_version import VERSION
-from runtime import file_stamp, locked, resolve_run_folder, stop_group
+from runtime import BoundedCache, file_stamp, locked, open_sqlite_ro, resolve_run_folder, stop_group
 
 TTL = 20
 RETRY_DELAY = 30
 TIMEOUT = 10
-_CACHE_LOCK = threading.Lock()
-_HOME_CACHE = {}
-_CACHE_PATH_CACHE = {}
-_FINGERPRINT_CACHE = {}
-_QUOTA_CACHE = {}
+_HOME_CACHE = BoundedCache(64)
+_CACHE_PATH_CACHE = BoundedCache(64)
+_FINGERPRINT_CACHE = BoundedCache(32)
+_QUOTA_CACHE = BoundedCache(32)
 _AUTH_401_RE = re.compile(r'\b401\s+unauthorized\b|\bhttp\s+401\b')
+_AUTH_REQUIRED_MESSAGE = '额度查询失败，请重新授权。'
 
 
 class QuotaAuthenticationError(ValueError):
@@ -38,8 +38,7 @@ def home_for(account):
     root_str = str(wake.ROOT)
     home_env = os.environ.get('HOME', '')
     key = (root_str, raw, home_env)
-    with _CACHE_LOCK:
-        cached = _HOME_CACHE.get(key)
+    cached = _HOME_CACHE.get(key)
     if cached is not None:
         return cached
     if raw is None:
@@ -48,28 +47,17 @@ def home_for(account):
         expanded = os.path.expanduser(raw)
         joined = expanded if os.path.isabs(expanded) else os.path.join(root_str, expanded)
         resolved = Path(os.path.realpath(joined))
-    with _CACHE_LOCK:
-        if len(_HOME_CACHE) >= 64:
-            _HOME_CACHE.clear()
-        _HOME_CACHE[key] = resolved
-    return resolved
+    return _HOME_CACHE.set(key, resolved)
 
 
 def cache_path(account):
     home = home_for(account)
-    root_str = str(wake.ROOT)
-    key = (root_str, str(home))
-    with _CACHE_LOCK:
-        cached = _CACHE_PATH_CACHE.get(key)
+    key = (str(wake.ROOT), str(home))
+    cached = _CACHE_PATH_CACHE.get(key)
     if cached is not None:
         return cached
     digest = hashlib.sha256(str(home).encode()).hexdigest()[:24]
-    path = wake.ROOT / '.local/quota' / (digest + '.json')
-    with _CACHE_LOCK:
-        if len(_CACHE_PATH_CACHE) >= 64:
-            _CACHE_PATH_CACHE.clear()
-        _CACHE_PATH_CACHE[key] = path
-    return path
+    return _CACHE_PATH_CACHE.set(key, wake.ROOT / '.local/quota' / (digest + '.json'))
 
 
 def fingerprint(account):
@@ -78,8 +66,7 @@ def fingerprint(account):
     if stamp is None:
         return None
     key = (auth_path, stamp)
-    with _CACHE_LOCK:
-        cached = _FINGERPRINT_CACHE.get(key)
+    cached = _FINGERPRINT_CACHE.get(key)
     if cached is not None:
         return cached
     try:
@@ -87,22 +74,16 @@ def fingerprint(account):
             digest = hashlib.sha256(source.read()).hexdigest()
     except OSError:
         return None
-    with _CACHE_LOCK:
-        if len(_FINGERPRINT_CACHE) >= 32:
-            _FINGERPRINT_CACHE.clear()
-        _FINGERPRINT_CACHE[key] = digest
-    return digest
+    return _FINGERPRINT_CACHE.set(key, digest)
 
 
 def read_cache(account):
-    path = cache_path(account)
-    path_str = str(path)
+    path_str = str(cache_path(account))
     stamp = file_stamp(path_str)
     if stamp is None:
         return {}
     key = (path_str, stamp)
-    with _CACHE_LOCK:
-        value = _QUOTA_CACHE.get(key)
+    value = _QUOTA_CACHE.get(key)
     if value is None:
         try:
             with open(path_str, 'r', encoding='utf-8') as source:
@@ -111,14 +92,14 @@ def read_cache(account):
             return {}
         if not isinstance(loaded, dict):
             return {}
-        value = loaded
-        with _CACHE_LOCK:
-            if len(_QUOTA_CACHE) >= 32:
-                _QUOTA_CACHE.clear()
-            _QUOTA_CACHE[key] = value
-    if value.get('fingerprint') == fingerprint(account):
-        return dict(value)
-    return {}
+        value = _QUOTA_CACHE.set(key, loaded)
+    if not value.get('fingerprint') or value['fingerprint'] != fingerprint(account):
+        return {}
+    if value.get('error') == _AUTH_REQUIRED_MESSAGE:
+        # Earlier releases recorded only this message for a rejected login.
+        return {'fingerprint': value['fingerprint'], 'authRequired': True,
+                'error': _AUTH_REQUIRED_MESSAGE, 'attemptedAt': value.get('attemptedAt', 0)}
+    return dict(value)
 
 
 def stale(value, now):
@@ -136,38 +117,64 @@ def stale(value, now):
     return False
 
 
-def snapshot(account):
+def snapshot(account, *, info=None):
     value = read_cache(account)
-    return {key: value.get(key, default) for key, default in (
-        ('windows', []), ('updatedAt', None), ('error', ''))} | {
-            'stale': stale(value, time.time())}
+    if info is None:
+        info = codex_auth.read_auth_info(home_for(account))
+    now = time.time()
+    until = info.get('subscriptionActiveUntil')
+    plan = value.get('planType')
+    claimed_plan = (info.get('plan') or '').lower()
+    expired = (until is not None and until <= now and (plan or claimed_plan) != 'free'
+               and (not codex_auth.plan_label(plan) or value.get('planCheckedAt', 0) < until))
+    auth_required = value.get('authRequired', False)
+    hidden = expired or auth_required
+    error = value.get('error', '')
+    if auth_required:
+        error = _AUTH_REQUIRED_MESSAGE
+    elif expired:
+        error = error or '订阅已到期，请刷新以确认当前套餐和额度。'
+    return {
+        'planType': None if hidden else plan, 'subscriptionExpired': expired, 'authRequired': auth_required,
+        'windows': [] if hidden else value.get('windows', []),
+        'updatedAt': None if hidden else value.get('updatedAt'),
+        'error': error, 'stale': hidden or stale(value, now),
+    }
 
 
-def normalize(result):
+def _codex_bucket(result):
     if not isinstance(result, dict):
         raise ValueError('额度服务响应格式无效。')
     buckets = result.get('rateLimitsByLimitId') or {}
     if not isinstance(buckets, dict):
         raise ValueError('额度服务响应格式无效。')
-    bucket = buckets.get('codex') or result.get('rateLimits') or {}
+    bucket = buckets.get('codex', result.get('rateLimits')) or {}
     if not isinstance(bucket, dict):
         raise ValueError('额度服务响应格式无效。')
     # Do not silently substitute a different model's quota bucket.
     if bucket.get('limitId') not in (None, 'codex'):
-        return []
+        return {}
+    return bucket
+
+
+def _windows(bucket):
     windows = []
     for key in ('primary', 'secondary'):
         row = bucket.get(key)
         if not isinstance(row, dict):
             continue
         minutes, used, reset = (row.get(k) for k in ('windowDurationMins', 'usedPercent', 'resetsAt'))
-        if minutes not in (300, 10080) or type(used) not in (int, float) or not math.isfinite(used):
+        if minutes not in (300, 10080, 43200) or type(used) not in (int, float) or not math.isfinite(used):
             continue
         if any(w['minutes'] == minutes for w in windows):
             continue
         windows.append({'minutes': minutes, 'remainingPercent': max(0, min(100, 100 - used)),
                         'resetsAt': reset if type(reset) in (int, float) and math.isfinite(reset) and reset > 0 else None})
     return sorted(windows, key=lambda w: w['minutes'])
+
+
+def normalize(result):
+    return _windows(_codex_bucket(result))
 
 
 def fetch(cfg, account, timeout=TIMEOUT):
@@ -211,7 +218,7 @@ def app_server(cfg, account, timeout=TIMEOUT):
                                     if (rpc_error.get('code') == 401
                                             or 'authentication required to read rate limits' in message
                                             or _AUTH_401_RE.search(message)):
-                                        raise QuotaAuthenticationError('额度查询失败，请重新授权。')
+                                        raise QuotaAuthenticationError(_AUTH_REQUIRED_MESSAGE)
                                 raise ValueError('额度查询失败，请检查网络或重新授权。')
                             return data['result']
                     remaining = deadline - time.monotonic()
@@ -239,27 +246,44 @@ def app_server(cfg, account, timeout=TIMEOUT):
 
             yield call
     finally:
-        try:
+        with suppress(OSError):
             process.stdin.close()
-        except OSError:
-            pass
         stop_group(process)
-        try:
+        with suppress(OSError):
             process.stdout.close()
-        except OSError:
-            pass
+
+
+def _apply_reading(value, account, response, now):
+    bucket = _codex_bucket(response)
+    reported_id = response.get('accountId')
+    if reported_id is not None:
+        account_id = codex_auth.read_auth_info(home_for(account)).get('accountId')
+        if account_id and reported_id != account_id:
+            raise ValueError('额度响应与登录账户不匹配，请重新刷新。')
+    windows = _windows(bucket)
+    plan = codex_auth.plan_code(bucket.get('planType'))
+    if plan:
+        value.update(planType=plan, planCheckedAt=now)
+    elif not windows:
+        value['error'] = '服务器暂未提供可显示的 Codex 额度。'
+        return False
+    # A confirmed tier can legitimately have no supported windows. Replace the
+    # windows together so an older subscription cannot supply a missing value.
+    value.update(windows=windows, updatedAt=now, error='')
+    value.pop('authRequired', None)
+    return True
 
 
 def save_confirmed_read(account, response, identity):
     """Save the quota read after redemption. Caller holds the quota lock."""
-    windows = normalize(response)
-    if not windows or not identity or fingerprint(account) != identity:
+    if not identity or fingerprint(account) != identity:
         return False
     now = time.time()
-    wake.atomic_write(cache_path(account), json.dumps({
-        'windows': windows, 'updatedAt': now, 'attemptedAt': now,
-        'fingerprint': identity, 'error': '',
-    }).encode())
+    value = read_cache(account)
+    if not _apply_reading(value, account, response, now) or fingerprint(account) != identity:
+        return False
+    value.update(attemptedAt=now, fingerprint=identity)
+    wake.atomic_write(cache_path(account), json.dumps(value).encode())
     return True
 
 
@@ -270,36 +294,45 @@ def refresh_account(cfg, account, force=False, observe=None):
             value = read_cache(account)
             now = time.time()
             elapsed = now - value.get('attemptedAt', 0)
-            if not force and (not stale(value, now) or 0 <= elapsed < RETRY_DELAY):
+            if not force and (not stale(value, now) or (value.get('error') and 0 <= elapsed < RETRY_DELAY)):
                 return
-            value['attemptedAt'] = now
+            home = home_for(account)
             identity_before = fingerprint(account)
-            response = None
-            read_error = None
-            try:
-                if observe is None:
-                    windows = fetch(cfg, account)
-                else:
+            if value.get('fingerprint') != identity_before:
+                value = {}
+            owner = codex_auth.read_auth_info(home)
+            # The CLI may renew its own login during a read. Discard the first
+            # response and retry once only for the same user AND workspace.
+            for attempt in range(2):
+                response = None
+                read_error = None
+                value['attemptedAt'] = now
+                try:
+                    if fingerprint(account) != identity_before:
+                        raise ValueError('登录信息已更新，请重新刷新额度。')
                     response = request(cfg, account, 'account/rateLimits/read')
-                    windows = normalize(response)
-                if windows:
-                    value['windows'] = windows
-                    value['updatedAt'] = time.time()
-                    value['error'] = ''
-                else:
-                    value['error'] = '服务器暂未提供 5 小时／每周额度。'
-            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-                read_error = error
-                value['error'] = str(error) if isinstance(error, (ValueError, TimeoutError)) else '额度查询失败，请检查网络与 Codex 登录状态。'
-            identity_after = fingerprint(account)
-            if identity_before != identity_after:
-                value = {'attemptedAt': now, 'error': '登录信息已更新，请重新刷新额度。'}
+                    _apply_reading(value, account, response, time.time())
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                    read_error = error
+                    if isinstance(error, QuotaAuthenticationError):
+                        value = {'attemptedAt': now, 'authRequired': True}
+                    value['error'] = str(error) if isinstance(error, (ValueError, TimeoutError)) else '额度查询失败，请检查网络与 Codex 登录状态。'
+                identity_after = fingerprint(account)
+                if identity_before == identity_after:
+                    break
+                if (attempt or not identity_before or not identity_after
+                        or not codex_auth.same_workspace_login(owner, codex_auth.read_auth_info(home))):
+                    value = {'attemptedAt': now, 'error': '登录信息已更新，请重新刷新额度。'}
+                    break
+                identity_before = identity_after
+                value = {}
+                now = time.time()
             value['fingerprint'] = identity_after
             wake.atomic_write(path, json.dumps(value).encode())
             if not value.get('error'):
                 record_wake_observations(account, value)
             if observe is not None and identity_before and identity_before == identity_after:
-                observe(account, response, read_error if response is None else None, identity_before)
+                observe(account, response, read_error, identity_before)
     except BlockingIOError:
         pass  # Another menu process owns this account's refresh.
 
@@ -310,7 +343,7 @@ def record_wake_observations(account, snapshot):
     if not path.exists():
         return
     try:
-        with sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True) as db:
+        with open_sqlite_ro(path) as db:
             rows = db.execute("SELECT finished,log FROM runs WHERE account=? AND status='succeeded' ORDER BY finished DESC LIMIT 4",
                               (account['name'],)).fetchall()
         root = wake.ROOT / 'work/runs'

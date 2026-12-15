@@ -1,8 +1,10 @@
+import contextlib
 import json
 from pathlib import Path
 import socket
 import struct
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -61,6 +63,33 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.client.call.call_args.args,
                          ('thread/read', {'threadId': 'active', 'includeTurns': False}))
 
+    def test_identity_distinguishes_sign_out_from_incomplete_account_data(self):
+        for response in (None, {}, {'account': {}}, {'account': {'email': ['a']}},
+                         {'account': {'email': 'a@example.invalid'}, 'workspaceRouting': {'chatgptAccountId': 3}}):
+            with self.subTest(response=response), self.assertRaises(ValueError):
+                self.client.call = Mock(return_value=response)
+                self.client.identity()
+        self.client.call = Mock(return_value={'account': None, 'workspaceRouting': {'chatgptAccountId': 'old'}})
+        signed_out = self.client.identity()
+        self.assertIsNone(signed_out['accountId'])
+        self.assertIsNone(signed_out['email'])
+
+    def test_pooled_connection_notices_live_switch_even_when_default_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            sock = live_session.socket_path(home)
+            sock.parent.mkdir()
+            sock.touch()
+            live_session.enable_client_reuse()
+            self.addCleanup(live_session.close_cached_clients)
+            live_session._CLIENT_POOL[str(home)] = (self.client, live_session.file_stamp(sock))
+            self.client.call = Mock(side_effect=[
+                {'account': {'type': 'chatgpt', 'email': name + '@example.invalid'}}
+                for name in ('first', 'second')
+            ])
+            self.assertEqual(live_session.identity(home)['email'], 'first@example.invalid')
+            self.assertEqual(live_session.identity(home)['email'], 'second@example.invalid')
+
     def test_fragmented_response_with_interleaved_ping(self):
         self.frame(b'{"result":', final=False)
         self.frame(b'ping', opcode=9)
@@ -107,6 +136,18 @@ class RenewalTests(unittest.TestCase):
         bridge.selected = 'a'
         bridge.selected_identity = session_bridge.menu.account_info(self.accounts[0])
         return bridge
+
+    @contextlib.contextmanager
+    def login_fixture(self):
+        marker = self.root / '.local/state/live-login.json'
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text('{"name":"a"}')
+        with patch.object(session_bridge.wake, 'ROOT', self.root), patch.object(
+                session_bridge.wake, 'config', return_value={'accounts': self.accounts}), patch.object(
+                session_bridge.menu, 'authorized_accounts', return_value=[]), patch.object(
+                session_bridge.live_session, 'socket_path', return_value=marker), patch.object(
+                session_bridge.Path, 'home', return_value=self.root):
+            yield marker
 
     def refresh(self, bridge, previous='id-a', renewal_error=None):
         with patch.object(session_bridge.wake, 'ROOT', self.root), patch.object(
@@ -161,6 +202,121 @@ class RenewalTests(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertIn('error', response)
         self.assertNotIn('secret-token', json.dumps(response))
+
+    def test_concurrent_same_identity_default_rotation_is_preserved(self):
+        default = self.root / '.codex'
+        self.authorize(default, 'a@example.com', 'id-a')
+        path = default / 'auth.json'
+        newer = json.loads(path.read_text())
+        newer['tokens']['refresh_token'] = 'rotated-externally'
+        response, _ = self.refresh(self.set_up_bridge(), renewal_error=lambda *a, **kw: path.write_text(json.dumps(newer)))
+        self.assertIn('result', response)
+        self.assertEqual(json.loads(path.read_text()), newer)
+
+    def test_renewal_preserves_a_separate_default_session_for_the_same_user(self):
+        default = self.root / '.codex'
+        self.authorize(default, 'a@example.com', 'id-a')
+        path = default / 'auth.json'
+        external = json.loads(path.read_text())
+        external['tokens']['refresh_token'] = 'separate-session'
+        path.write_text(json.dumps(external))
+        response, _ = self.refresh(self.set_up_bridge())
+        self.assertIn('result', response)
+        self.assertEqual(json.loads(path.read_text()), external)
+
+    def test_matching_default_follows_a_rotation_of_the_isolated_login(self):
+        default = self.root / '.codex'
+        self.authorize(default, 'a@example.com', 'id-a')
+        selected = self.root / 'a/auth.json'
+        rotated = json.loads(selected.read_text())
+        rotated['tokens']['refresh_token'] = 'rotated-by-cli'
+        response, _ = self.refresh(self.set_up_bridge(), renewal_error=lambda *a, **kw: selected.write_text(json.dumps(rotated)))
+        self.assertIn('result', response)
+        self.assertEqual(json.loads((default / 'auth.json').read_text()), rotated)
+
+    def test_renewal_waits_for_quota_lock_and_reports_temporary_contention(self):
+        bridge = self.set_up_bridge()
+        with self.login_fixture(), contextlib.ExitStack() as holder:
+            path = session_bridge.quota.cache_path(self.accounts[0]).with_suffix('.lock')
+            holder.enter_context(session_bridge.menu.locked(path))
+            with patch.object(session_bridge.time, 'sleep', side_effect=lambda _: holder.close()) as wait:
+                response, calls = self.refresh(bridge)
+            wait.assert_called_once()
+            self.assertIn('result', response)
+            self.assertEqual(calls, 1)
+            with patch.object(session_bridge.menu, '_locked_wait', side_effect=BlockingIOError()):
+                response, calls = self.refresh(bridge)
+            self.assertEqual(calls, 0)
+            self.assertIn('retry', response['error']['message'])
+            self.assertNotIn('reauthorization', response['error']['message'])
+
+    def test_partial_switch_rebinds_renewal_without_overwriting_the_default(self):
+        default = self.root / '.codex'
+        self.authorize(default, 'a@example.com', 'id-a')
+        prior = (default / 'auth.json').read_bytes()
+        original_write = session_bridge.wake.atomic_write
+        def fail_default(path, data):
+            if path == default / 'auth.json':
+                raise OSError('fixture write error')
+            original_write(path, data)
+        bridge = self.set_up_bridge()
+        bridge.client.identity.return_value = session_bridge.menu.account_info(self.accounts[1])
+        with self.login_fixture() as marker, patch.object(session_bridge.wake, 'atomic_write', side_effect=fail_default):
+            with self.assertRaisesRegex(session_bridge.menu.SwitchError, '已切换.*默认登录未保存'):
+                bridge.switch('b')
+            self.assertEqual(bridge.selected, 'b')
+            self.assertEqual(json.loads(marker.read_text())['name'], 'b')
+            response, calls = self.refresh(bridge, previous='id-b')
+        self.assertEqual(calls, 1)
+        self.assertEqual(response['result']['chatgptAccountId'], 'id-b')
+        self.assertEqual((default / 'auth.json').read_bytes(), prior)
+
+    def test_switch_does_not_replace_external_login_updated_during_the_rpc(self):
+        default = self.root / '.codex'
+        self.authorize(default, 'a@example.com', 'id-a')
+        path = default / 'auth.json'
+        newer = json.loads(path.read_text())
+        newer['tokens']['refresh_token'] = 'rotated-by-another-client'
+        bridge = self.set_up_bridge()
+        bridge.client.call.side_effect = lambda *args: path.write_text(json.dumps(newer))
+        bridge.client.identity.return_value = session_bridge.menu.account_info(self.accounts[1])
+        with self.login_fixture(), self.assertRaisesRegex(session_bridge.menu.LiveLoginNotSaved, '其他程序'):
+            bridge.switch('b')
+        self.assertEqual(bridge.selected, 'b')
+        self.assertEqual(json.loads(path.read_text()), newer)
+
+    def test_renewal_inside_login_rpc_is_deferred_without_using_previous_account(self):
+        bridge = self.set_up_bridge()
+        bridge.changing_login = True
+        response, calls = self.refresh(bridge)
+        self.assertEqual(calls, 0)
+        self.assertIn('retry', response['error']['message'])
+        self.assertNotIn('result', response)
+
+    def test_unconfirmed_switch_never_keeps_serving_previous_identity(self):
+        bridge = self.set_up_bridge()
+        bridge.client.identity.side_effect = TimeoutError()
+        with self.login_fixture(), self.assertRaises(session_bridge.menu.UnconfirmedLogin):
+            bridge.switch('b')
+        self.assertIsNone(bridge.selected)
+        self.assertIsNone(bridge.client)
+        self.assertFalse((self.root / '.codex/auth.json').exists())
+
+    def test_attach_restores_renewal_without_replacing_a_different_default(self):
+        default = self.root / '.codex'
+        self.authorize(default, 'b@example.com', 'id-b')
+        prior = (default / 'auth.json').read_bytes()
+        bridge = session_bridge.Bridge()
+        bridge.client = Mock()
+        bridge.client.identity.return_value = session_bridge.menu.account_info(self.accounts[0])
+        bridge.client.call.return_value = {'authMethod': 'chatgptAuthTokens'}
+        with self.login_fixture() as marker:
+            bridge.attach()
+            self.assertEqual(bridge.selected, 'a')
+            self.assertEqual(bridge.client.call.call_args.args[0], 'account/login/start')
+            self.assertTrue(marker.exists())
+            self.assertEqual((default / 'auth.json').read_bytes(), prior)
+            self.assertFalse((self.root / '.local/backups').exists())
 
     def test_switch_waits_for_confirmation_only_when_a_shared_task_is_active(self):
         bridge = self.set_up_bridge()

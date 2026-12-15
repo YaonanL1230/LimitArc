@@ -3,34 +3,25 @@ import hashlib
 import json
 import os
 import subprocess
-import threading
 import time
 import uuid
 
 import quota
 import wake
-from runtime import file_stamp, locked
+from runtime import BoundedCache, file_stamp, locked
 
-_JSON_CACHE_LOCK = threading.Lock()
-_JSON_CACHE = {}
-_ACCOUNTS_ROOT_CACHE = {}
-_BANKED_PATH_CACHE = {}
+_JSON_CACHE = BoundedCache(32)
+_ACCOUNTS_ROOT_CACHE = BoundedCache(16)
+_BANKED_PATH_CACHE = BoundedCache(64)
 
 
 def _accounts_root():
     root_str = str(wake.ROOT)
-    with _JSON_CACHE_LOCK:
-        cached = _ACCOUNTS_ROOT_CACHE.get(root_str)
+    cached = _ACCOUNTS_ROOT_CACHE.get(root_str)
     if cached is not None:
         return cached
     resolved = (wake.ROOT / '.local/accounts').resolve()
-    resolved_prefix = str(resolved) + os.sep
-    entry = (resolved, resolved_prefix)
-    with _JSON_CACHE_LOCK:
-        if len(_ACCOUNTS_ROOT_CACHE) >= 16:
-            _ACCOUNTS_ROOT_CACHE.clear()
-        _ACCOUNTS_ROOT_CACHE[root_str] = entry
-    return entry
+    return _ACCOUNTS_ROOT_CACHE.set(root_str, (resolved, str(resolved) + os.sep))
 
 
 def _read_json_cached(path):
@@ -39,17 +30,11 @@ def _read_json_cached(path):
     if stamp is None:
         return None
     key = (path_str, stamp)
-    with _JSON_CACHE_LOCK:
-        cached = _JSON_CACHE.get(key)
+    cached = _JSON_CACHE.get(key)
     if cached is not None:
         return cached
     with open(path_str, 'r', encoding='utf-8') as source:
-        data = json.load(source)
-    with _JSON_CACHE_LOCK:
-        if len(_JSON_CACHE) >= 32:
-            _JSON_CACHE.clear()
-        _JSON_CACHE[key] = data
-    return data
+        return _JSON_CACHE.set(key, json.load(source))
 
 
 READ = 'account/rateLimits/read'
@@ -71,16 +56,10 @@ class BankedResetService:
         if not home_str.startswith(prefix):
             return None
         info = self.account_info(account)
-        root_str = str(wake.ROOT)
-        bkey = (root_str, home_str)
-        with _JSON_CACHE_LOCK:
-            path = _BANKED_PATH_CACHE.get(bkey)
+        bkey = (str(wake.ROOT), home_str)
+        path = _BANKED_PATH_CACHE.get(bkey)
         if path is None:
-            path = wake.ROOT / '.local/banked-resets' / quota.cache_path(account).name
-            with _JSON_CACHE_LOCK:
-                if len(_BANKED_PATH_CACHE) >= 64:
-                    _BANKED_PATH_CACHE.clear()
-                _BANKED_PATH_CACHE[bkey] = path
+            path = _BANKED_PATH_CACHE.set(bkey, wake.ROOT / '.local/banked-resets' / quota.cache_path(account).name)
         return path, info
 
     @staticmethod
@@ -106,7 +85,7 @@ class BankedResetService:
             return {'accountID': None, 'fetchStatus': 'authRequired'}
         data = self._cached(path, info) or {'accountID': account_id, 'fetchStatus': 'unknown'}
         try:
-            intent = self._intent(str(path)[:-5] + '.redemption.json' if str(path).endswith('.json') else path.with_suffix('.redemption.json'))
+            intent = self._intent(path.with_suffix('.redemption.json'))
             if (intent.get('state') == 'pending' and intent.get('accountID') == account_id
                     and intent.get('email') == info['email']):
                 data['pendingRedemption'] = True

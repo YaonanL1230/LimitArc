@@ -5,9 +5,12 @@ enum QuotaRingStyle {
     static let track = Color.primary.opacity(0.11)
 
     static func accessibilityValue(_ quota: DesktopCardQuota) -> String {
-        let fiveHour = QuotaColorScale.displayPercent(quota.fiveHour).map { "\($0)%" } ?? "未知"
-        let weekly = QuotaColorScale.displayPercent(quota.weekly).map { "\($0)%" } ?? "未知"
-        return "5h \(fiveHour)，每周 \(weekly)"
+        let rings = quota.rings
+        guard !rings.isEmpty else { return "暂无额度数据" }
+        return rings.map { ring in
+            let percent = QuotaColorScale.displayPercent(ring.percent).map { "\($0)%" } ?? "未知"
+            return "\(ring.title) \(percent)"
+        }.joined(separator: "，")
     }
 }
 
@@ -41,26 +44,30 @@ struct ConcentricSemiGauge<Center: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     let quota: DesktopCardQuota
     let size: ConcentricSemiGaugeSize
+    let showsTitles: Bool
     @ViewBuilder let center: () -> Center
 
-    private func ring(_ percent: Double?, radius: CGFloat, window: QuotaColorScale.Window) -> some View {
-        let stroke = StrokeStyle(lineWidth: size.stroke, lineCap: .round)
-        let sweep = 190 * DesktopCardQuota.arcFraction(percent)
+    private func ring(_ reading: DesktopCardQuota.Ring, radius: CGFloat, width: CGFloat) -> some View {
+        let stroke = StrokeStyle(lineWidth: width, lineCap: .round)
+        let sweep = 190 * DesktopCardQuota.arcFraction(reading.percent)
         let progress = QuotaArc(radius: radius, sweep: sweep)
         let rotation = Angle.degrees(175)
-        let displayPercent = QuotaColorScale.displayPercent(percent)
+        let displayPercent = QuotaColorScale.displayPercent(reading.percent)
         let scale = QuotaColorScale(displayPercent: displayPercent)
-        let label = Text(displayPercent.map { "\($0)%" } ?? "–")
-            .font(.system(size: 9, weight: .bold))
+        let percentText = displayPercent.map { "\($0)%" } ?? "–"
+        let label = Text(showsTitles ? "\(reading.title) \(percentText)" : percentText)
+            .font(.system(size: min(9, width), weight: .bold))
             .monospacedDigit()
-            .fixedSize()
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: radius * 1.8)
         let top = CGPoint(x: size.diameter / 2, y: size.centerY - radius)
 
         return ZStack {
             QuotaArc(radius: radius, sweep: 190).stroke(QuotaRingStyle.track, style: stroke)
                 .rotationEffect(rotation)
             if sweep > 0 {
-                progress.stroke(scale.angularGradient(for: window, sweep: sweep), style: stroke)
+                progress.stroke(scale.angularGradient(for: reading.colorWindow, sweep: sweep), style: stroke)
                     .rotationEffect(rotation)
             }
             label.foregroundStyle(scale.labelColor(in: colorScheme, normal: .primary.opacity(0.78)))
@@ -77,9 +84,18 @@ struct ConcentricSemiGauge<Center: View>: View {
     }
 
     var body: some View {
+        let rings = quota.visibleRings
+        // Fit three reported periods into the same band, preserving the space for the account name.
+        let gap: CGFloat = rings.count > 2 ? 1 : 2.5
+        let width = rings.count > 2 ? (2 * size.stroke + 2.5 - 2 * gap) / 3 : size.stroke
         ZStack {
-            ring(quota.fiveHour, radius: size.outerRadius, window: .fiveHour)
-            ring(quota.weekly, radius: size.innerRadius, window: .weekly)
+            if rings.isEmpty {
+                Text("暂无额度").font(.caption2).foregroundStyle(.secondary)
+                    .position(x: size.centerY, y: size.centerY / 2)
+            }
+            ForEach(Array(rings.enumerated()), id: \.offset) { index, reading in
+                ring(reading, radius: size.centerY - width / 2 - CGFloat(index) * (width + gap), width: width)
+            }
             center()
                 .frame(maxWidth: size.hollowDiameter - 6)
                 .position(x: size.diameter / 2, y: size.centerY - 2)
@@ -103,8 +119,10 @@ struct ConcentricOrbGauge: View {
         let displayPercent = QuotaColorScale.displayPercent(quota.lowest)
         let percent = displayPercent.map { "\($0)%" } ?? "–"
         ZStack {
-            ring(quota.fiveHour, diameter: 34, width: 2.5, window: .fiveHour)
-            ring(quota.weekly, diameter: 26, width: 2, window: .weekly)
+            ForEach(Array(quota.visibleRings.enumerated()), id: \.offset) { index, reading in
+                ring(reading.percent, diameter: 34 - CGFloat(index) * 7, width: index == 0 ? 2.5 : 2,
+                     window: reading.colorWindow)
+            }
             Text(percent)
                 .font(.system(size: percent.count > 3 ? 7 : 9, weight: .bold))
                 .monospacedDigit()

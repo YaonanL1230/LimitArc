@@ -64,6 +64,8 @@ struct AntigravityWakeResult: Encodable, Sendable {
 }
 
 enum AntigravityWake {
+    private struct LoginChanged: Error {}
+
     private static let settings =
         #"{"useG1Credits":false,"agentMode":"","toolPermission":"request-review","permissions":{"deny":["read_file(*)","write_file(*)","command(*)","mcp(*)","read_url(*)","execute_url(*)"]}}"#
 
@@ -144,20 +146,29 @@ enum AntigravityWake {
             return .init(status: "skipped", reason: "agy_unavailable")
         }
         let quota = AntigravityQuotaCLI(executableURL: executable, timeout: .seconds(25))
+        // The shared lock serializes LimitArc, but an external client can change the
+        // Keychain between separate CLI invocations. Keep one revision for the run.
+        let revision = loginRevision()
         do {
             _ = try await withPreflightRetry(attempts: 2, initialDelay: .milliseconds(500)) {
                 try await AntigravityQuotaCLI.version(of: executable, deadline: .now.advanced(by: .seconds(8)))
             }
+            guard let revision, !revision.isEmpty else { throw AntigravityQuotaError.protectionUnavailable }
+            @Sendable func checkLogin() throws {
+                guard loginRevision() == revision else { throw LoginChanged() }
+            }
+            try checkLogin()
 
             func liveSample(attempts: Int, initialDelay: Duration) async throws -> AntigravityWakeSample? {
                 try await withPreflightRetry(attempts: attempts, initialDelay: initialDelay) {
-                    let beforeRevision = loginRevision()
+                    try checkLogin()
                     let groups = try await quota.read(skipVersionCheck: true)
+                    try checkLogin()
                     let now = Date()
                     if let quotaCacheURL {
                         let cache = AntigravityQuotaCache(url: quotaCacheURL)
                         var snapshot = AntigravityQuotaSnapshot(accountID: id, groups: groups, fetchedAt: now,
-                                                               loginRevision: beforeRevision == loginRevision() ? beforeRevision : nil)
+                                                               loginRevision: revision)
                         snapshot.retainAccountEmail(from: cache.load())
                         try? cache.save(snapshot)
                     }
@@ -172,7 +183,7 @@ enum AntigravityWake {
             if let reused = reusablePreflightSample(
                 from: cachedSnapshot,
                 accountID: id,
-                loginRevision: loginRevision(),
+                loginRevision: revision,
                 pool: pool,
                 maxAge: preview ? 15 : 45
             ) {
@@ -196,6 +207,7 @@ enum AntigravityWake {
                 return .init(status: "skipped", reason: "window_already_active", before: before)
             }
             let models = try await withPreflightRetry(attempts: 2, initialDelay: .milliseconds(1500)) {
+                try checkLogin()
                 let output = try await AntigravityQuotaCLI.run(
                     executable, arguments: ["models"], deadline: .now.advanced(by: .seconds(20))
                 )
@@ -207,6 +219,7 @@ enum AntigravityWake {
             let listed = String(decoding: models.stdout, as: UTF8.self).split(whereSeparator: \.isNewline).contains {
                 $0.split(whereSeparator: \.isWhitespace).first == Substring(model)
             }
+            try checkLogin()
             guard listed else { return .init(status: "skipped", reason: "model_unavailable", before: before) }
             if preview { return .init(status: "ready", before: before) }
 
@@ -215,6 +228,7 @@ enum AntigravityWake {
             try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
             defer { try? FileManager.default.removeItem(at: workspace) }
+            try checkLogin()
             let started = Date()
             var result = await request(executable, workspace: workspace, model: model)
             let finished = Date()
@@ -224,6 +238,7 @@ enum AntigravityWake {
             if result.status == "succeeded" {
                 func verificationSample() async throws -> AntigravityWakeSample? {
                     do { return try await liveSample(attempts: 2, initialDelay: .seconds(1)) }
+                    catch is LoginChanged { throw LoginChanged() }
                     catch let error as AntigravityQuotaError where error == .providerRestricted || error == .rateLimited {
                         throw error
                     }
@@ -233,6 +248,8 @@ enum AntigravityWake {
                     result.firstAfter = try await verificationSample()
                     try await Task.sleep(for: .seconds(4))
                     result.after = try await verificationSample()
+                } catch is LoginChanged {
+                    result.reason = "login_changed"
                 } catch let error as AntigravityQuotaError {
                     result.reason = reason(for: error)
                 }
@@ -313,6 +330,7 @@ enum AntigravityWake {
 
     static func reason(for error: Error) -> String {
         switch error {
+        case is LoginChanged: return "login_changed"
         case AntigravityQuotaError.authenticationRequired: return "authentication_required"
         case AntigravityQuotaError.accessDenied: return "access_denied"
         case AntigravityQuotaError.providerRestricted: return "provider_restricted"
@@ -351,9 +369,7 @@ struct AntigravityWakeCommand {
                 print(#"{"status":"ready"}"#)
                 return
             }
-            let cacheURL = root
-                .appendingPathComponent(".local/antigravity-quota")
-                .appendingPathComponent(antigravityHexFilename(for: id))
+            let cacheURL = antigravityQuotaCacheURL(root: root, accountID: id)
             let result = await AntigravityWake.check(id: id, pool: pool, model: model,
                                                     preview: action == "preview",
                                                     quotaCacheURL: cacheURL, requestGuard: requestGuard,

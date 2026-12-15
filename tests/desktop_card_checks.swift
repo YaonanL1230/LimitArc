@@ -29,6 +29,41 @@ struct DesktopCardChecks {
         assert(!firstPage.usesSharedFooter)
         checkDesktopOrbSelection(snapshot)
         assert(snapshot.overviewCodexAccount?.id == "working")
+        var freeSnapshot = snapshot
+        freeSnapshot.codexAccounts = [.init(id: "free", name: "Free", providerIcon: nil, isCurrent: true,
+                                            fiveHourPercent: nil, weeklyPercent: nil, thirtyDayPercent: 42,
+                                            isSavedOAuth: true)]
+        let decodedFree = try! JSONDecoder().decode(DesktopCardSnapshot.self, from: JSONEncoder().encode(freeSnapshot))
+        let freeGauge = DesktopCardLayout.smallPage(for: decodedFree).codex[0].cardQuota
+        assert(freeGauge.rings.map(\.title) == ["30 天"] && freeGauge.lowest == 42)
+        let freeOrb = decodedFree.orbCandidates.first { $0.pool == .codex }
+        assert(freeOrb?.quota == freeGauge && freeOrb?.tooltip.contains("30 天 42%") == true)
+        var agySnapshot = DesktopCardSnapshot.empty
+        agySnapshot.antigravityAccounts = [
+            .init(id: "active", name: "AGY", providerIcon: nil, isCurrent: true,
+                  gemini5h: nil, geminiWeekly: 0, claude5h: nil, claudeWeekly: nil, geminiThirtyDay: 81)
+        ]
+        let decodedAGY = try! JSONDecoder().decode(DesktopCardSnapshot.self, from: JSONEncoder().encode(agySnapshot))
+        let agyPage = DesktopCardLayout.mediumPages(for: decodedAGY, windowWidth: 480)[0]
+        assert(agyPage.antigravityPools.map(\.id) == ["gemini"])
+        assert(agyPage.antigravityPools[0].quota.rings.map(\.title) == ["每周", "30 天"])
+        assert(!agyPage.usesDualWindowLegend(for: .auto))
+        let agyOrb = DesktopOrbPresentation(snapshot: decodedAGY, target: .auto, sources: decodedAGY.orbCandidates)
+        assert(agyOrb.tooltip.contains("周 0% / 30 天 81%") && !agyOrb.tooltip.contains("5h"))
+        assert(DesktopCardQuota(fiveHour: nil, weekly: 5).rings.map(\.title) == ["每周"])
+        assert(DesktopCardQuota(fiveHour: 5, weekly: nil).rings.map(\.title) == ["5h"])
+        assert(DesktopCardQuota(fiveHour: 5, weekly: 4, thirtyDay: 3).rings.map(\.title) == ["5h", "每周", "30 天"])
+        assert(firstPage.usesDualWindowLegend(for: .gemini))
+        let monthly = DesktopQuotaWindow(title: "每月", percent: 11)
+        agySnapshot.antigravityAccounts[0].claudeAdditionalWindows = [monthly]
+        let withMonthly = try! JSONDecoder().decode(DesktopCardSnapshot.self, from: JSONEncoder().encode(agySnapshot))
+        let monthlyGauge = withMonthly.antigravityAccounts[0].poolGauges.first { $0.id == "claude" }?.quota
+        assert(monthlyGauge?.rings.map(\.title) == ["每月"] && monthlyGauge?.lowest == 11)
+        let monthlyOrb = DesktopOrbPresentation(snapshot: withMonthly, target: .antigravity,
+                                               sources: withMonthly.orbCandidates, antigravityPool: .claude)
+        assert(monthlyOrb.tooltip.contains("每月 11%"))
+        let fourWindows = DesktopCardQuota(fiveHour: 25, weekly: 0, thirtyDay: 78, additionalWindows: [monthly])
+        assert(fourWindows.rings.count == 4 && fourWindows.visibleRings.map(\.percent) == [0, 11, 25])
         var apiRoute = snapshot
         apiRoute.isAPIRouteActive = true
         apiRoute.monitoredRoute = nil

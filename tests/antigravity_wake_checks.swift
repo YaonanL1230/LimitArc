@@ -192,6 +192,8 @@ struct AntigravityWakeChecks {
         import json, pathlib, sys
         root = pathlib.Path(__file__).parent
         args = sys.argv[1:]
+        if (root / 'switch-during').exists() and (root / 'switch-during').read_text() == args[0]:
+            (root / 'login').write_text('changed')
         if args == ['--version']:
             print((root / 'version').read_text().strip())
             sys.exit(0)
@@ -274,6 +276,38 @@ struct AntigravityWakeChecks {
         precondition(switched.status == "ready" && quotaCache.load()?.accountEmail == nil)
         precondition(!FileManager.default.fileExists(atPath: mockDir.appendingPathComponent("legacy-p").path))
 
+        // The official client can replace the live login independently of LimitArc's lock.
+        // Cover a fresh read and a cached preflight, and ensure neither dispatches a prompt.
+        let loginFile = mockDir.appendingPathComponent("login")
+        let switchFile = mockDir.appendingPathComponent("switch-during")
+        let readLogin: @Sendable () -> String? = { try? String(contentsOf: loginFile, encoding: .utf8) }
+        let cachedBeforeChange = quotaCache.load()
+        for (command, login) in [("usage", "new-login"), ("models", "other-login")] {
+            try login.write(to: loginFile, atomically: true, encoding: .utf8)
+            try command.write(to: switchFile, atomically: true, encoding: .utf8)
+            let aborted = await AntigravityWake.check(
+                pool: .gemini, model: "gemini-3.8-flash-medium", preview: false,
+                executableURL: mockCLI, quotaCacheURL: cacheURL, loginRevision: readLogin
+            )
+            precondition(readLogin() == "changed" && aborted.status == "skipped")
+            precondition(aborted.reason == "login_changed" && !aborted.attempted)
+            precondition(quotaCache.load() == cachedBeforeChange)
+            precondition(!FileManager.default.fileExists(atPath: mockDir.appendingPathComponent("print-calls").path))
+        }
+        try FileManager.default.removeItem(at: switchFile)
+        let usageCalls = mockDir.appendingPathComponent("usage-calls")
+        let callsBefore = try Data(contentsOf: usageCalls)
+        for revision: String? in [nil, ""] {
+            let unavailable = await AntigravityWake.check(
+                pool: .gemini, model: "gemini-3.8-flash-medium", preview: false,
+                executableURL: mockCLI, quotaCacheURL: cacheURL, loginRevision: { revision }
+            )
+            precondition(unavailable.reason == "protection_unavailable" && !unavailable.attempted)
+        }
+        let callsAfter = try Data(contentsOf: usageCalls)
+        precondition(callsAfter == callsBefore && !FileManager.default.fileExists(atPath: mockDir.appendingPathComponent("print-calls").path))
+        precondition(quotaCache.load() == cachedBeforeChange)
+
         // Even when a fresh (<45s) quota snapshot is reused, live `agy models` must block `--print` on sign-out or 503.
         try Data("1".utf8).write(to: mockDir.appendingPathComponent("auth-error"))
         let runBlockedByAuth = await AntigravityWake.check(
@@ -314,6 +348,19 @@ struct AntigravityWakeChecks {
         )
         precondition(executed.status == "succeeded" && executed.attempted && executed.after?.fiveHourRemaining == 0.99)
         precondition(!FileManager.default.fileExists(atPath: mockDir.appendingPathComponent("legacy-p").path))
+
+        // A change while the model is running must not validate the original request
+        // using a second account's quota or schedule another attempt.
+        try FileManager.default.removeItem(at: mockDir.appendingPathComponent("ran"))
+        try "login-2".write(to: loginFile, atomically: true, encoding: .utf8)
+        try "--print".write(to: switchFile, atomically: true, encoding: .utf8)
+        let changedAfterDispatch = await AntigravityWake.check(
+            pool: .gemini, model: "gemini-3.8-flash-medium", preview: false,
+            executableURL: mockCLI, quotaCacheURL: cacheURL, loginRevision: readLogin
+        )
+        precondition(changedAfterDispatch.attempted && changedAfterDispatch.reason == "login_changed")
+        precondition(changedAfterDispatch.window == "unverified" && changedAfterDispatch.firstAfter == nil)
+        precondition(quotaCache.load()?.loginRevision == "login-2" && readLogin() == "changed")
 
         print("Antigravity wake checks passed: pinned completion, tool rejection, stable/4.5h reset, preflight retry, sibling cache reuse, and moving estimate.")
     }

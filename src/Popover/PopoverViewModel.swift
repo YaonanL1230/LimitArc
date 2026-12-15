@@ -114,9 +114,24 @@ struct PopoverSubscription: Hashable {
     }
 }
 
-enum PopoverQuotaPeriod: String {
-    case fiveHour = "5h"
-    case weekly = "每周"
+enum PopoverQuotaPeriod: Int, CaseIterable {
+    case fiveHour = 300, weekly = 10_080, thirtyDay = 43_200
+
+    var title: String {
+        switch self {
+        case .fiveHour: return "5h"
+        case .weekly: return "每周"
+        case .thirtyDay: return "30 天"
+        }
+    }
+
+    var paceKey: String {
+        switch self {
+        case .fiveHour: return "5h"
+        case .weekly: return "weekly"
+        case .thirtyDay: return "30d"
+        }
+    }
 }
 
 struct PopoverQuotaReading {
@@ -140,7 +155,7 @@ struct PopoverQuotaReading {
             ?? "时间待确认"
     }
 
-    func resetText(for period: PopoverQuotaPeriod, now: Date) -> String {
+    func resetText(for period: PopoverQuotaPeriod?, now: Date) -> String {
         if estimated { return "已重置 · 估算" }
         guard let reset = validReset else { return "" }
         if reset <= now { return displayPercent == 100 ? "" : "待刷新" }
@@ -148,7 +163,7 @@ struct PopoverQuotaReading {
             : QuotaDisplayTime.compactTimestamp(reset)
     }
 
-    func compactResetLines(for period: PopoverQuotaPeriod, now: Date) -> (primary: String, secondary: String?) {
+    func compactResetLines(for period: PopoverQuotaPeriod?, now: Date) -> (primary: String, secondary: String?) {
         if estimated { return ("已重置", nil) }
         guard let reset = validReset else { return ("–", nil) }
         if reset <= now { return (displayPercent == 100 ? "–" : "待刷新", nil) }
@@ -161,7 +176,7 @@ struct PopoverQuotaReading {
         return (QuotaDisplayTime.compactDate(reset), QuotaDisplayTime.compactTime(reset))
     }
 
-    func compactResetText(for period: PopoverQuotaPeriod, now: Date) -> String {
+    func compactResetText(for period: PopoverQuotaPeriod?, now: Date) -> String {
         let lines = compactResetLines(for: period, now: now)
         guard let secondary = lines.secondary else { return lines.primary }
         return "\(lines.primary) \(secondary)"
@@ -169,33 +184,55 @@ struct PopoverQuotaReading {
 }
 
 struct PopoverQuotaPair {
-    let fiveHour: PopoverQuotaReading
-    let weekly: PopoverQuotaReading
+    private var values: [PopoverQuotaPeriod: PopoverQuotaReading] = [:]
 
-    var readings: [PopoverQuotaReading] { [fiveHour, weekly] }
-    var desktopQuota: DesktopCardQuota { .init(fiveHour: fiveHour.percent, weekly: weekly.percent) }
-    var summary: String { "5h \(fiveHour.percentText)  ·  周 \(weekly.percentText)" }
+    private(set) var additionalBuckets: [AntigravityQuotaBucket] = []
+
+    subscript(_ period: PopoverQuotaPeriod) -> PopoverQuotaReading { values[period] ?? .init() }
+
+    var fiveHour: PopoverQuotaReading { self[.fiveHour] }
+    var weekly: PopoverQuotaReading { self[.weekly] }
+    var thirtyDay: PopoverQuotaReading { self[.thirtyDay] }
+    var reportedPeriods: [PopoverQuotaPeriod] { PopoverQuotaPeriod.allCases.filter { self[$0].percent != nil } }
+    var readings: [PopoverQuotaReading] {
+        reportedPeriods.map { self[$0] } + additionalBuckets.map { .init(percent: $0.remainingPercent, reset: $0.resetTime) }
+    }
+    var reportedSummary: String {
+        let periods = reportedPeriods.map { "\($0.title) \(self[$0].percentText)" }
+        let other = additionalBuckets.map { "\($0.windowTitle) \(PopoverQuotaReading(percent: $0.remainingPercent).percentText)" }
+        return (periods + other).joined(separator: " · ")
+    }
+    var desktopQuota: DesktopCardQuota {
+        .init(fiveHour: fiveHour.percent, weekly: weekly.percent, thirtyDay: thirtyDay.percent,
+              additionalWindows: additionalBuckets.compactMap { bucket in
+                  bucket.remainingPercent.map { DesktopQuotaWindow(title: bucket.windowTitle, percent: $0) }
+              })
+    }
 
     init(codex quota: QuotaSnapshot?, now: Date) {
-        func reading(_ minutes: Int, colorWindow: QuotaColorScale.Window) -> PopoverQuotaReading {
-            guard let quota, let window = quota.windows.first(where: { $0.minutes == minutes }) else { return .init() }
-            return PopoverQuotaReading(percent: window.displayedPercent(updatedAt: quota.updatedAt, now: now),
-                                       reset: window.resetsAt.map(Date.init(timeIntervalSince1970:)),
-                                       estimated: window.estimatedReset(updatedAt: quota.updatedAt, now: now), window: colorWindow)
+        guard let quota else { return }
+        for window in quota.windows {
+            guard let period = PopoverQuotaPeriod(rawValue: window.minutes) else { continue }
+            values[period] = .init(percent: window.displayedPercent(updatedAt: quota.updatedAt, now: now),
+                                   reset: window.resetsAt.map(Date.init(timeIntervalSince1970:)),
+                                   estimated: window.estimatedReset(updatedAt: quota.updatedAt, now: now),
+                                   window: period == .fiveHour ? .fiveHour : .weekly)
         }
-        fiveHour = reading(300, colorWindow: .fiveHour)
-        weekly = reading(10080, colorWindow: .weekly)
     }
 
     init(pool: AntigravityPool, quota: AntigravityQuotaSnapshot?, now: Date) {
-        func reading(_ window: String, colorWindow: QuotaColorScale.Window) -> PopoverQuotaReading {
-            guard let quota, let bucket = pool.group(in: quota)?.primaryBucket(window) else { return .init() }
-            return PopoverQuotaReading(percent: bucket.displayedPercent(fetchedAt: quota.fetchedAt, now: now),
-                                       reset: bucket.resetTime,
-                                       estimated: bucket.estimatedReset(fetchedAt: quota.fetchedAt, now: now), window: colorWindow)
+        self.init(group: pool.group(in: quota), fetchedAt: quota?.fetchedAt ?? now, now: now)
+    }
+
+    init(group: AntigravityQuotaGroup?, fetchedAt: Date, now: Date) {
+        guard let group else { return }
+        for period in PopoverQuotaPeriod.allCases {
+            guard let bucket = group.primaryBucket(period.paceKey), bucket.remainingPercent != nil else { continue }
+            values[period] = .init(percent: bucket.displayedPercent(fetchedAt: fetchedAt, now: now),
+                                   reset: bucket.resetTime, estimated: bucket.estimatedReset(fetchedAt: fetchedAt, now: now),
+                                   window: period == .fiveHour ? .fiveHour : .weekly)
         }
-        fiveHour = reading("5h", colorWindow: .fiveHour)
-        weekly = reading("weekly", colorWindow: .weekly)
+        additionalBuckets = group.additionalBuckets
     }
 }
 
@@ -273,6 +310,14 @@ struct PopoverEmeraldStatus {
     }
 }
 
+extension AntigravityProfileSummary {
+    // An outside sign-in can invalidate the registry's last selection without
+    // changing its stored profile. Keep that profile available for switching.
+    func isCurrentLogin(in state: AntigravityQuotaState?) -> Bool {
+        isCurrent && state?.usableSnapshot?.isUnlinked != true
+    }
+}
+
 struct PopoverData {
     var snapshot = Snapshot()
     var subscription: AccountCard? = nil
@@ -339,7 +384,7 @@ struct PopoverData {
     var activeCodexName: String? { snapshot.currentIsAPI == true ? nil : snapshot.currentName }
 
     var activeAntigravityProfile: AntigravityProfileSummary? {
-        antigravityProfiles.first(where: \.isCurrent) ?? antigravityProfiles.first
+        antigravityProfiles.first { $0.isCurrentLogin(in: antigravityState) }
     }
 
     func antigravityEmail(for profile: AntigravityProfileSummary?) -> String? {
@@ -376,7 +421,7 @@ struct PopoverData {
                     id: "quick-agy-\(profile.id)",
                     title: profile.effectiveTitle,
                     help: email ?? profile.effectiveTitle,
-                    current: profile.isCurrent,
+                    current: profile.isCurrentLogin(in: antigravityState),
                     action: .selectAntigravityAccount(profile.id),
                     helpContainsEmail: email?.contains("@") == true
                 )
@@ -417,7 +462,9 @@ struct PopoverData {
             let account = snapshot.currentIsAPI == true ? subscription : PopoverSubscription.active(in: snapshot)
             readings = PopoverQuotaPair(codex: account?.quota, now: now).readings
         case .antigravity:
-            readings = AntigravityPool.allCases.flatMap { antigravityQuota($0, now: now).readings }
+            if let snapshot = activeAntigravitySnapshot {
+                readings = snapshot.groups.flatMap { PopoverQuotaPair(group: $0, fetchedAt: snapshot.fetchedAt, now: now).readings }
+            } else { readings = [] }
         }
         return readings.filter { $0.percent != nil }
             .min { ($0.percent ?? 100) < ($1.percent ?? 100) } ?? .init()
@@ -677,30 +724,10 @@ final class PopoverViewModel: ObservableObject {
         let codex_home: String?
     }
 
-    private struct ConfigFileStamp: Equatable {
-        let dev: dev_t
-        let ino: ino_t
-        let size: off_t
-        let mtimeSec: Int
-        let mtimeNsec: Int
-
-        static func of(_ path: String) -> Self? {
-            var st = stat()
-            guard stat(path, &st) == 0 else { return nil }
-            return Self(
-                dev: st.st_dev,
-                ino: st.st_ino,
-                size: st.st_size,
-                mtimeSec: st.st_mtimespec.tv_sec,
-                mtimeNsec: st.st_mtimespec.tv_nsec
-            )
-        }
-    }
-
     private final class ConfiguredCodexCache: @unchecked Sendable {
         struct Entry {
-            let localStamp: ConfigFileStamp?
-            let defaultsStamp: ConfigFileStamp?
+            let localStamp: PosixFileStamp?
+            let defaultsStamp: PosixFileStamp?
             let accounts: [ConfiguredCodexAccount]
         }
 
@@ -715,8 +742,8 @@ final class PopoverViewModel: ObservableObject {
             let config = root.appendingPathComponent("config", isDirectory: true)
             let localURL = config.appendingPathComponent("local.json")
             let defaultsURL = config.appendingPathComponent("defaults.json")
-            let localStamp = ConfigFileStamp.of(localURL.path)
-            let defaultsStamp = ConfigFileStamp.of(defaultsURL.path)
+            let localStamp = PosixFileStamp.of(localURL.path)
+            let defaultsStamp = PosixFileStamp.of(defaultsURL.path)
             let key = root.path
             if let cached = lock.withLock({ entries[key] }),
                cached.localStamp == localStamp && cached.defaultsStamp == defaultsStamp {
@@ -772,4 +799,8 @@ final class PopoverViewModel: ObservableObject {
 
 extension AntigravityPool {
     var wakeKey: String { self == .gemini ? "gemini" : "claude_gpt" }
+}
+
+extension PopoverBrand {
+    static func pool(_ pool: AntigravityPool) -> Self { pool == .gemini ? .gemini : .claude }
 }

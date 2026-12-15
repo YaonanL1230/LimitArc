@@ -1,3 +1,4 @@
+import io
 import json
 from pathlib import Path
 import stat
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / 'src'))
 import api_connections
+import menu_backend
 from runtime import locked
 
 
@@ -17,6 +19,70 @@ class APIConnectionTests(unittest.TestCase):
         self.addCleanup(workspace.cleanup)
         self.root = Path(workspace.name)
         self.path = self.root / api_connections.STATE_PATH
+
+    def test_preview_checks_for_tasks_before_replacement_and_protects_concurrent_edits(self):
+        url = 'https://gateway.example/v1'
+        old = api_connections.add(self.root, url, 'first')
+        path = Path(api_connections.find(self.root, old['name'])['key_path'])
+
+        def submit(**options):
+            form = {'url': 'HTTPS://Gateway.Example/v1/', 'key': 'replacement-key'}
+            return menu_backend.add_api_connection(io.BytesIO(json.dumps(form).encode()), **options)
+
+        with patch.object(api_connections.wake, 'ROOT', self.root), patch.object(
+                menu_backend.live_session, 'socket_path', return_value=self.root), patch.object(
+                menu_backend.live_session, 'Client') as client:
+            client.return_value.__enter__.return_value.has_active_thread.return_value = True
+            preview = submit(preview=True)
+            self.assertTrue(preview['replacing'])
+            self.assertEqual(preview['taskStatus'], 'active')
+            self.assertNotIn('replacement-key', json.dumps(preview))
+            self.assertEqual(path.read_text(), 'first')
+            with self.assertRaisesRegex(ValueError, '确认替换'):
+                submit()
+            client.return_value.__enter__.return_value.has_active_thread.return_value = False
+            idle = submit(preview=True)
+            self.assertEqual(idle['taskStatus'], 'idle')
+            client.return_value.__enter__.return_value.has_active_thread.return_value = True
+            with self.assertRaisesRegex(ValueError, '任务状态已变化'):
+                submit(revision=idle['revision'])
+            self.assertEqual(path.read_text(), 'first')
+            api_connections.add(self.root, url, 'updated-elsewhere')
+            with self.assertRaisesRegex(ValueError, '已变化'):
+                submit(revision=preview['revision'], tasks_confirmed=True)
+            self.assertEqual(path.read_text(), 'updated-elsewhere')
+            client.side_effect = TimeoutError()
+            updated = submit(preview=True)
+            self.assertEqual(updated['taskStatus'], 'unknown')
+            with self.assertRaisesRegex(ValueError, '任务状态已变化'):
+                submit(revision=updated['revision'])
+            self.assertEqual(path.read_text(), 'updated-elsewhere')
+            submit(revision=updated['revision'], tasks_confirmed=True)
+            self.assertEqual(path.read_text(), 'replacement-key')
+
+    def test_drifted_route_is_not_selected_and_its_referenced_key_is_preserved(self):
+        saved = api_connections.add(self.root, 'https://one.example/v1', 'first')
+        name = saved['name']
+        path = api_connections.find(self.root, name)['key_path']
+        table = {'base_url': saved['url'], 'wire_api': 'responses',
+                 'auth': {'command': '/bin/cat', 'args': [path]}}
+        for provider in ('custom', name):
+            route = {'provider': provider, 'config': {'model_providers': {provider: table}}}
+            def active():
+                return menu_backend.codex_routing.api_identity(route, self.root)
+            with self.subTest(provider=provider), patch.object(api_connections.wake, 'ROOT', self.root), patch.object(
+                    api_connections.wake, 'config', return_value={'accounts': []}), patch.object(
+                    menu_backend.live_session, 'identity', side_effect=active), patch.object(Path, 'home', return_value=self.root):
+                self.assertEqual(menu_backend.current_account([])['currentName'], name)
+                table['base_url'] = 'https://two.example/v1'
+                self.assertIsNone(menu_backend.current_account([])['currentName'])
+                with self.assertRaisesRegex(ValueError, '仍引用'):
+                    menu_backend.remove_api_connection(name)
+                self.assertTrue(Path(path).exists())
+                table['base_url'] = saved['url']
+                table['auth']['args'] = ['/other' + path]
+                self.assertIsNone(menu_backend.current_account([])['currentName'])
+                table['auth']['args'] = [path]
 
     def test_api_keys_are_private_and_same_url_updates_the_connection(self):
         self.assertEqual(api_connections.list_connections(self.root), [])

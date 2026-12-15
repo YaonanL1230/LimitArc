@@ -99,15 +99,20 @@ private struct CivilTimeBucketer {
     }
 
     @inline(__always)
+    private static func isoWeekdayAndWeekStart(dayNum: Int64) -> (weekday: Int, weekDayNum: Int64) {
+        let shifted = dayNum + 3 // 1970-01-01 is Thursday (ISO Monday=0 -> 3)
+        let weekday = Int(shifted - floorDiv(shifted, 7) * 7)
+        return (weekday, dayNum - Int64(weekday))
+    }
+
+    @inline(__always)
     mutating func bucket(for utc: Double) -> (index: Int, weekStart: Date, hourEnd: Double) {
         let (offset, transitionEnd) = offsetAndTransition(for: utc)
         let localInt = Int64(floor(utc + offset))
         let hourNum = Self.floorDiv(localInt, 3600)
         let dayNum = Self.floorDiv(hourNum, 24)
         let hourOfDay = Int(hourNum - dayNum * 24)
-        let shifted = dayNum + 3 // 1970-01-01 is Thursday (ISO Monday=0 -> 3)
-        let weekday = Int(shifted - Self.floorDiv(shifted, 7) * 7)
-        let weekDayNum = dayNum - Int64(weekday)
+        let (weekday, weekDayNum) = Self.isoWeekdayAndWeekStart(dayNum: dayNum)
         if weekDayNum != cachedWeekStartKey {
             cachedWeekStartKey = weekDayNum
             if fixedOffset != nil {
@@ -122,11 +127,8 @@ private struct CivilTimeBucketer {
 
     mutating func weekStart(for date: Date) -> Date {
         if let offset = fixedOffset {
-            let localInt = Int64(floor(date.timeIntervalSince1970 + offset))
-            let dayNum = Self.floorDiv(localInt, 86_400)
-            let shifted = dayNum + 3
-            let weekday = Int(shifted - Self.floorDiv(shifted, 7) * 7)
-            let weekDayNum = dayNum - Int64(weekday)
+            let dayNum = Self.floorDiv(Int64(floor(date.timeIntervalSince1970 + offset)), 86_400)
+            let (_, weekDayNum) = Self.isoWeekdayAndWeekStart(dayNum: dayNum)
             return Date(timeIntervalSince1970: Double(weekDayNum) * 86_400.0 - offset)
         }
         return EmeraldReport.weekStart(date, calendar())
@@ -232,7 +234,7 @@ final class EmeraldHistory {
                         inOutage = false
                         pending = nil
                     }
-                    let transport = ["timeout", "connection", "dns", "tls", "stream", "gatewayTimeout", "upstreamError"].contains(outcome)
+                    let transport = APIResponseObservation.Event.Outcome(rawValue: outcome)?.isOutageFailure == true
                     if outcome == "completed" {
                         pending = nil
                         inOutage = false
@@ -281,9 +283,7 @@ final class EmeraldHistory {
         return statement
     }
 
-    private func queryCached(_ sql: String, _ args: [Value] = [], row: (OpaquePointer) -> Void = { _ in }) throws {
-        let statement = try prepared(sql)
-        defer { sqlite3_reset(statement) }
+    private func execute(_ statement: OpaquePointer, args: [Value], row: (OpaquePointer) -> Void) throws {
         for (index, arg) in args.enumerated() {
             let i = Int32(index + 1)
             let rc: Int32
@@ -299,23 +299,17 @@ final class EmeraldHistory {
         guard rc == SQLITE_DONE else { throw currentStoreError() }
     }
 
+    private func queryCached(_ sql: String, _ args: [Value] = [], row: (OpaquePointer) -> Void = { _ in }) throws {
+        let statement = try prepared(sql)
+        defer { sqlite3_reset(statement) }
+        try execute(statement, args: args, row: row)
+    }
+
     private func query(_ sql: String, _ args: [Value] = [], row: (OpaquePointer) -> Void = { _ in }) throws {
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { throw currentStoreError() }
         defer { sqlite3_finalize(statement) }
-        for (index, arg) in args.enumerated() {
-            let i = Int32(index + 1)
-            let rc: Int32
-            switch arg {
-            case .text(let s): rc = sqlite3_bind_text(statement, i, s, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-            case .number(let n): rc = sqlite3_bind_double(statement, i, n)
-            case .null: rc = sqlite3_bind_null(statement, i)
-            }
-            guard rc == SQLITE_OK else { throw currentStoreError() }
-        }
-        var rc = sqlite3_step(statement)
-        while rc == SQLITE_ROW { row(statement); rc = sqlite3_step(statement) }
-        guard rc == SQLITE_DONE else { throw currentStoreError() }
+        try execute(statement, args: args, row: row)
     }
 
     private func transaction(_ body: () throws -> Void) {

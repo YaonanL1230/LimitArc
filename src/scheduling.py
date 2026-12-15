@@ -1,5 +1,6 @@
 """Target-zone scheduling and DST-aware conversion to macOS local time."""
 import datetime as dt
+import functools
 import os
 from pathlib import Path
 import time
@@ -7,16 +8,20 @@ from zoneinfo import ZoneInfo
 
 UTC = dt.timezone.utc
 MINUTE = dt.timedelta(minutes=1)
-_ZONE_CACHE = {}
 _LOCALTIME_CACHE = None
 
 
+@functools.lru_cache(maxsize=64)
 def _zone(name):
-    cached = _ZONE_CACHE.get(name)
-    if cached is None:
-        cached = ZoneInfo(name)
-        _ZONE_CACHE[name] = cached
-    return cached
+    return ZoneInfo(name)
+
+
+def _zone_name_from_localtime():
+    name = os.path.realpath('/etc/localtime').partition('/zoneinfo/')[2]
+    try:
+        return _zone(name).key if name else 'Etc/UTC'
+    except (ValueError, KeyError):
+        return 'Etc/UTC'
 
 
 def _localtime_state():
@@ -38,12 +43,7 @@ def _localtime_state():
     if cached is not None and cached[0] == key:
         _LOCALTIME_CACHE = (key, cached[1], cached[2], now_mono + 2.0)
         return cached[1], cached[2], key
-    target = os.path.realpath('/etc/localtime')
-    name = target.partition('/zoneinfo/')[2]
-    try:
-        zone_name = _zone(name).key if name else 'Etc/UTC'
-    except (ValueError, KeyError):
-        zone_name = 'Etc/UTC'
+    zone_name = _zone_name_from_localtime()
     with open('/etc/localtime', 'rb') as source:
         tz = ZoneInfo.from_file(source)
     _LOCALTIME_CACHE = (key, tz, zone_name, now_mono + 2.0)
@@ -113,14 +113,7 @@ def system_zone_name():
     # macOS points /etc/localtime into the IANA zoneinfo tree. Use the name
     # rather than a current offset so future slots still follow DST.
     _, name, _ = _localtime_state()
-    if name is not None:
-        return name
-    location = str(Path('/etc/localtime').resolve())
-    parsed = location.partition('/zoneinfo/')[2]
-    try:
-        return _zone(parsed).key if parsed else 'Etc/UTC'
-    except (ValueError, KeyError):
-        return 'Etc/UTC'
+    return name if name is not None else _zone_name_from_localtime()
 
 
 def next_request(cfg, now=None):

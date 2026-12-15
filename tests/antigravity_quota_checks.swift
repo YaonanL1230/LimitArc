@@ -263,6 +263,27 @@ private func checkParser() throws {
     assert(Set(buckets.map(\.id)).count == 3 && buckets.allSatisfy { $0.remainingPercent == nil && $0.resetTime == nil })
     let empty = try AntigravityUsageJSON.parse(usage("[]"))
     assert(empty.isEmpty)
+    let group = try AntigravityUsageJSON.parse(usage("""
+    [{"name":"Gemini","buckets":[
+      {"id":"gemini-weekly","window":"weekly"},
+      {"id":"week","window":" 7D ","remaining_fraction":0},
+      {"id":"fixed","window":"30d","remaining_fraction":0.9},
+      {"id":"calendar","window":"monthly","remaining_fraction":0.3},
+      {"id":"short","window":"Daily","remaining_fraction":0.2},
+      {"id":"other","window":" Custom cycle ","remaining_fraction":1},
+      {"id":"named","name":"Query credits","remaining_fraction":0.8},
+      {"id":"missing","window":"hourly"}
+    ]}]
+    """))[0]
+    assert(group.primaryBucket("weekly")?.id.bucketID == "week")
+    assert(group.primaryBucket("7d")?.remainingPercent == 0)
+    assert(group.primaryBucket("30d")?.id.bucketID == "fixed")
+    assert(group.primaryBucket("monthly")?.id.bucketID == "calendar")
+    assert(group.additionalBuckets.map(\.windowTitle) == ["每月", "每天", "Custom cycle", "Query credits"])
+    assert(group.additionalBuckets.map(\.windowKey) == ["monthly", "daily", "custom cycle", nil])
+    let withTier = fixture.replacingOccurrences(of: #""groups":"#, with: #""tier_display_name":"Google AI Ultra","groups":"#)
+    let ultra = try AntigravityUsageJSON.reading(Data(withTier.utf8))
+    assert(ultra.subscriptionTier == "Google AI Ultra" && ultra.groups == groups)
 
     for invalid in [
         "{}", "{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{}}}",
@@ -404,6 +425,11 @@ private func checkCacheAndAuthentication() async throws {
     let fail1 = await provider.refresh()
     assert(fail1.status == .stale && fail1.lastError == .commandFailed && fail1.snapshot == fresh.snapshot && mock.pids.count == 2)
     assert(fail1.retryAt == clock.now().addingTimeInterval(15 * 60))
+    let shorterPoll = await provider.nextAutomaticPollDate(interval: 60)
+    let longerPoll = await provider.nextAutomaticPollDate(interval: 45 * 60)
+    assert(shorterPoll == fail1.retryAt && longerPoll == clock.now().addingTimeInterval(45 * 60))
+    _ = await provider.refresh(interval: 60)
+    assert(mock.pids.count == 2, "Shortening the interval must respect the current retry deadline")
 
     // Manual Cmd+R works immediately during auto-backoff (constrained only by its own 30s cooldown & 403/429 guards).
     let manualDuringBackoff = await provider.refresh(force: true)
@@ -732,7 +758,14 @@ private func checkQuotaOwnershipSurvivesLoginRenewal() async throws {
     let revision = Revision()
     let mock = try MockCLI()
     defer { mock.remove() }
-    try mock.write(alice, to: "cli_log")
+    let tierPrefix = "I1209 01:20:07.000000 1 auth_provider.go:100] [AuthProvider] SetUserTier called with "
+    let ultra = tierPrefix + #"userTier: "g1-ultra-tier", tierDisplayName: "Google AI Ultra""# + "\n"
+    let free = tierPrefix + #"userTier: "free-tier", tierDisplayName: """# + "\n"
+    let other = tierPrefix + #"userTier: "example-tier", tierDisplayName: "Education Plus""# + "\n"
+    assert(AntigravityQuotaCLI.reportedTier(in: Data((ultra + free).utf8)) == "Free")
+    assert(AntigravityQuotaCLI.reportedTier(in: Data(other.utf8)) == "Education Plus")
+    assert(AntigravityQuotaCLI.reportedTier(in: Data(alice.utf8)) == nil)
+    try mock.write(alice + ultra, to: "cli_log")
     let cacheURL = mock.directory.appendingPathComponent("current.json")
     let profileCacheURL = mock.directory.appendingPathComponent(antigravityHexFilename(for: "A"))
     let clock = TestClock()
@@ -744,6 +777,7 @@ private func checkQuotaOwnershipSurvivesLoginRenewal() async throws {
     let first = await provider.refresh(force: true)
     assert(first.snapshot?.profileID == "A" && first.snapshot?.cliIdentity == digest)
     assert(first.snapshot?.accountEmail == "first@example.invalid")
+    assert(first.snapshot?.subscriptionTier == "Google AI Ultra")
     let logPath = try String(contentsOf: mock.directory.appendingPathComponent("log_path"), encoding: .utf8)
     assert(!FileManager.default.fileExists(atPath: URL(fileURLWithPath: logPath).deletingLastPathComponent().path))
 

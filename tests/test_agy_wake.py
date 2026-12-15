@@ -106,6 +106,38 @@ class AntigravityWakeTests(unittest.TestCase):
                     agy_wake.run_slot(root, plan, LATE)
                     helper.assert_called_once()
 
+    def test_login_change_only_allows_confirmed_manual_retry_before_dispatch(self):
+        class Clock(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls.fromisoformat('2026-11-27T12:00+08:00').astimezone(tz)
+
+        changed = {'status': 'skipped', 'reason': 'login_changed', 'attempted': False}
+        plan = agy_wake.settings(CFG)
+        with tempfile.TemporaryDirectory() as directory, patch.object(agy_wake, 'datetime', Clock):
+            root = Path(directory)
+            (root / '.local/state').mkdir(parents=True)
+            with patch.object(agy_wake, 'invoke', return_value=changed) as helper:
+                agy_wake.run_slot(root, plan, EARLY)
+                self.assertFalse(agy_wake.pending(root, plan, EARLY))
+                agy_wake.run_slot(root, plan, EARLY)
+                helper.assert_called_once()
+            with patch.object(agy_wake, 'invoke', return_value={'status': 'ready'}) as helper:
+                preview = agy_wake.wake_preview(root, CFG, '06:00')
+                self.assertTrue(preview['canRun'] and preview['showAction'])
+                self.assertEqual(helper.call_args.args[1], 'preview')
+                self.assertEqual(agy_wake.wake_execute(root, CFG, '06:00', token='wrong')['sent'], 0)
+                helper.assert_called_once()
+            with patch.object(agy_wake, 'invoke', return_value={'status': 'succeeded', 'attempted': True}) as helper:
+                self.assertEqual(agy_wake.wake_execute(root, CFG, '06:00', token=preview['token'])['sent'], 1)
+                self.assertEqual(agy_wake.wake_execute(root, CFG, '06:00', token=preview['token'])['sent'], 0)
+                helper.assert_called_once()
+        row = {'status': 'skipped', 'attempts': 0, 'evidence': changed}
+        for uncertain in ({'attempted': True}, {'attempted': None}):
+            self.assertFalse(agy_wake._is_retryable_row({**row, 'evidence': {**changed, **uncertain}}))
+        self.assertFalse(agy_wake._is_retryable_row({**row, 'attempts': 1}))
+        self.assertFalse(agy_wake._is_retryable_row({**row, 'status': 'failed'}))
+
     def test_scheduler_catches_up_codex_and_only_runs_latest_agy_slot(self):
         class Clock(dt.datetime):
             @classmethod

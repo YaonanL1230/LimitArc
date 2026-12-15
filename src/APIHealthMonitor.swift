@@ -33,21 +33,25 @@ struct APIResponseObservation: Decodable, Equatable {
 
         func isFresh(at time: TimeInterval) -> Bool { observedAt <= time && time < expiresAt }
 
+        private func withHTTP(_ base: String) -> String {
+            httpStatus.map { "\(base) (HTTP \($0))" } ?? base
+        }
+
         var resultLabel: String {
             switch outcome {
             case .completed: return "生成完成"
             case .responded, .unverified: return "结果未确认"
             case .streaming: return "请求中"
             case .retrying: return "重试中"
-            case .timeout: return httpStatus.map { "请求超时 (HTTP \($0))" } ?? "请求超时"
-            case .gatewayTimeout: return httpStatus.map { "网关超时 (HTTP \($0))" } ?? "网关超时"
-            case .upstreamError: return httpStatus.map { "上游异常 (HTTP \($0))" } ?? "上游异常"
+            case .timeout: return withHTTP("请求超时")
+            case .gatewayTimeout: return withHTTP("网关超时")
+            case .upstreamError: return withHTTP("上游异常")
             case .connection: return "连接失败"
             case .dns: return "DNS 解析失败"
             case .tls: return "TLS 握手失败"
             case .stream: return "流中断"
-            case .limited: return httpStatus.map { "请求限流 (HTTP \($0))" } ?? "请求限流"
-            case .incompatible: return httpStatus.map { "请求不兼容 (HTTP \($0))" } ?? "请求不兼容"
+            case .limited: return withHTTP("请求限流")
+            case .incompatible: return withHTTP("请求不兼容")
             case .access:
                 switch httpStatus {
                 case 401: return "API 认证被拒绝"
@@ -55,7 +59,7 @@ struct APIResponseObservation: Decodable, Equatable {
                 default: return "API 访问被拒绝"
                 }
             case .configuration: return "配置不可用"
-            case .requestError: return httpStatus.map { "请求失败 (HTTP \($0))" } ?? "请求失败"
+            case .requestError: return withHTTP("请求失败")
             }
         }
     }
@@ -253,13 +257,10 @@ final class EmeraldHealthMonitor {
         let activeAt = latest?.observedAt ?? 0
         if outage == nil {
             guard suppressedReactiveUntil.map({ now() >= $0 }) ?? true else { return }
-            let eventAt: TimeInterval?
-            if passive.phase == .failed {
-                eventAt = passive.observation?.confirmedResult?.observedAt ?? passive.observation?.latest.observedAt
-            } else if passive.phase == .detecting, passive.observation?.activity?.outcome == .retrying {
-                eventAt = passive.observation?.activity?.observedAt
-            } else {
-                eventAt = nil
+            let eventAt: TimeInterval? = switch passive.phase {
+            case .failed: APIHealthFusion.timestamp(for: passive)
+            case .detecting where passive.observation?.activity?.outcome == .retrying: passive.observation?.activity?.observedAt
+            default: nil
             }
             if let eventAt, eventAt > activeAt, eventAt != lastReactivePassiveAt {
                 lastReactivePassiveAt = eventAt
@@ -269,7 +270,7 @@ final class EmeraldHealthMonitor {
             return
         }
         if passive.phase == .verified,
-           let eventAt = passive.observation?.confirmedResult?.observedAt ?? passive.observation?.latest.observedAt,
+           let eventAt = APIHealthFusion.timestamp(for: passive),
            eventAt > activeAt, eventAt != lastReactivePassiveAt {
             lastReactivePassiveAt = eventAt
             reactiveFailureProbe = false
@@ -465,7 +466,7 @@ enum APIHealthFusion {
         return active
     }
 
-    private static func timestamp(for snapshot: APIHealthSnapshot) -> TimeInterval? {
+    static func timestamp(for snapshot: APIHealthSnapshot) -> TimeInterval? {
         switch snapshot.phase {
         case .detecting:
             return snapshot.observation?.activity?.observedAt ?? snapshot.observation?.latest.observedAt

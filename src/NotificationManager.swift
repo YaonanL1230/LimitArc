@@ -14,29 +14,29 @@ struct NotificationPreferences: Equatable {
     var wakeFailures: Bool = true
     var emeraldOutage: Bool = true
 
-    init(enabled: Bool = true, lowQuota: Bool = true, resetRecovery: Bool = true,
-         wakeFailures: Bool = true, emeraldOutage: Bool = true) {
-        self.enabled = enabled
-        self.lowQuota = lowQuota
-        self.resetRecovery = resetRecovery
-        self.wakeFailures = wakeFailures
-        self.emeraldOutage = emeraldOutage
-    }
-
-    init(preferences: UserDefaults) {
-        enabled = preferences.object(forKey: Self.enabledKey) as? Bool ?? true
-        lowQuota = preferences.object(forKey: Self.lowQuotaKey) as? Bool ?? true
-        resetRecovery = preferences.object(forKey: Self.resetRecoveryKey) as? Bool ?? true
-        wakeFailures = preferences.object(forKey: Self.wakeFailuresKey) as? Bool ?? true
-        emeraldOutage = preferences.object(forKey: Self.emeraldOutageKey) as? Bool ?? true
+    private static var preferenceBindings: [(WritableKeyPath<Self, Bool>, String)] {
+        [
+            (\.enabled, enabledKey),
+            (\.lowQuota, lowQuotaKey),
+            (\.resetRecovery, resetRecoveryKey),
+            (\.wakeFailures, wakeFailuresKey),
+            (\.emeraldOutage, emeraldOutageKey),
+        ]
     }
 
     func save(to preferences: UserDefaults) {
-        preferences.set(enabled, forKey: Self.enabledKey)
-        preferences.set(lowQuota, forKey: Self.lowQuotaKey)
-        preferences.set(resetRecovery, forKey: Self.resetRecoveryKey)
-        preferences.set(wakeFailures, forKey: Self.wakeFailuresKey)
-        preferences.set(emeraldOutage, forKey: Self.emeraldOutageKey)
+        for (keyPath, key) in Self.preferenceBindings {
+            preferences.set(self[keyPath: keyPath], forKey: key)
+        }
+    }
+}
+
+extension NotificationPreferences {
+    init(preferences: UserDefaults) {
+        self.init()
+        for (keyPath, key) in Self.preferenceBindings {
+            self[keyPath: keyPath] = preferences.object(forKey: key) as? Bool ?? true
+        }
     }
 }
 

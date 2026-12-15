@@ -106,35 +106,19 @@ struct PopoverSubviews: View {
 
     private var codexWakeModelControls: some View {
         VStack(spacing: 4) {
-            let recommendedModel = data.snapshot.recommendedCodexWakeModel ?? data.snapshot.effectiveCodexWakeModel
-            let autoModelTitle = recommendedModel.map { "自动最轻（推荐 · \($0)）" } ?? "自动最轻（推荐）"
             wakeModelMenu("唤醒模型", value: data.codexWakeModelLabel, busy: data.updatingCodexWakeModel,
                           help: "默认自动选择最轻量的可见模型，也可以按需固定指定模型", identifier: "codex-wake-model") {
-                Button(autoModelTitle) {
-                    model.onAction(.setCodexWakeModel(nil, data.snapshot.codexWakeReasoningEffort))
-                }
-                if !data.codexWakeModelOptions.isEmpty {
-                    Divider()
-                    ForEach(data.codexWakeModelOptions) { option in
-                        Button(option.label) {
-                            model.onAction(.setCodexWakeModel(option.slug, data.snapshot.codexWakeReasoningEffort))
-                        }
-                    }
-                }
+                WakeModelMenuContent.codexModelItems(
+                    recommended: data.snapshot.recommendedCodexWakeModel ?? data.snapshot.effectiveCodexWakeModel,
+                    options: data.codexWakeModelOptions
+                ) { model.onAction(.setCodexWakeModel($0, data.snapshot.codexWakeReasoningEffort)) }
             }
             .disabled(data.updatingCodexWakeModel)
 
-            let lowestEffort = data.codexWakeAvailableEfforts.first ?? "low"
             wakeModelMenu("推理强度", value: data.codexWakeEffortLabel, busy: data.updatingCodexWakeModel,
                           help: "默认使用最低推理强度以加快定时唤醒并减少消耗", identifier: "codex-wake-effort") {
-                Button("最低（推荐 · \(lowestEffort)）") {
-                    model.onAction(.setCodexWakeModel(data.snapshot.codexWakeModel, nil))
-                }
-                Divider()
-                ForEach(data.codexWakeAvailableEfforts, id: \.self) { effort in
-                    Button(effort) {
-                        model.onAction(.setCodexWakeModel(data.snapshot.codexWakeModel, effort))
-                    }
+                WakeModelMenuContent.codexEffortItems(efforts: data.codexWakeAvailableEfforts) {
+                    model.onAction(.setCodexWakeModel(data.snapshot.codexWakeModel, $0))
                 }
             }
             .disabled(data.updatingCodexWakeModel)
@@ -142,27 +126,15 @@ struct PopoverSubviews: View {
     }
 
     private func antigravityPoolModelControl(_ pool: AntigravityPool, currentID: String) -> some View {
-        let modelKey = "\(currentID):\(pool.wakeKey):model"
-        let busy = data.updatingAntigravityWake == modelKey || data.refreshingAntigravityWakeModels
-        let recommended = data.recommendedAntigravityWakeModel(for: pool)
-        let options = data.antigravityWakeModelOptions(for: pool)
+        let busy = data.updatingAntigravityWake == "\(currentID):\(pool.wakeKey):model" || data.refreshingAntigravityWakeModels
         return wakeModelMenu("唤醒模型", value: data.antigravityWakeModelLabel(for: pool), busy: busy,
                              help: "默认使用该模型池最轻量模型，也可指定特定模型", identifier: "agy-wake-model-\(pool.wakeKey)") {
-            Button("自动最轻（推荐 · \(recommended)）") {
-                model.onAction(.setAntigravityWakeModel(pool, nil))
-            }
-            Divider()
-            if options.isEmpty {
-                Button("立即拉取模型列表…") {
-                    model.onAction(.refreshAntigravityWakeModels)
-                }
-            } else {
-                ForEach(options) { option in
-                    Button(option.slug) {
-                        model.onAction(.setAntigravityWakeModel(pool, option.slug))
-                    }
-                }
-            }
+            WakeModelMenuContent.antigravityPoolItems(
+                recommended: data.recommendedAntigravityWakeModel(for: pool),
+                options: data.antigravityWakeModelOptions(for: pool),
+                select: { model.onAction(.setAntigravityWakeModel(pool, $0)) },
+                refresh: { model.onAction(.refreshAntigravityWakeModels) }
+            )
         }
         .disabled(busy || !canChangeAntigravityWake)
     }

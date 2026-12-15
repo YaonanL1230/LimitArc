@@ -1,17 +1,16 @@
 """Read the catalog CC Switch rendered for a matching Codex API connection."""
-from contextlib import closing
 import json
 from pathlib import Path
 import re
 import sqlite3
-import threading
 
 from api_connections import _normalize_url
-from runtime import sqlite_stamp
+from runtime import BoundedCache, open_sqlite_ro, sqlite_stamp
 
-_DB_CACHE_LOCK = threading.Lock()
-_DB_CACHE = {}
-_AVAILABLE_CACHE = {}
+_DB_CACHE = BoundedCache(8)
+_AVAILABLE_CACHE = BoundedCache(
+    32, copy_fn=lambda rows: [{'id': item['id'], 'reasoningLevels': list(item['reasoningLevels'])} for item in rows],
+)
 
 
 SETTING = re.compile(
@@ -48,12 +47,11 @@ def _load_all_profiles(db_path):
     if stamp[0] is None:
         return {}
     key = (str(db_path), stamp)
-    with _DB_CACHE_LOCK:
-        cached = _DB_CACHE.get(key)
+    cached = _DB_CACHE.get(key)
     if cached is not None:
         return cached
     by_url = {}
-    with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=0.2)) as db:
+    with open_sqlite_ro(db_path, timeout=0.2) as db:
         rows = db.execute("""
             SELECT json_extract(settings_config, '$.config'),
                    json_extract(settings_config, '$.modelCatalog.models')
@@ -69,11 +67,7 @@ def _load_all_profiles(db_path):
                     )
             except ValueError:
                 continue
-    with _DB_CACHE_LOCK:
-        if len(_DB_CACHE) >= 8:
-            _DB_CACHE.clear()
-        _DB_CACHE[key] = by_url
-    return by_url
+    return _DB_CACHE.set(key, by_url)
 
 
 def _saved_profile(db_path, url):
@@ -128,18 +122,13 @@ def available_models(url, *, home=None):
     if stamp[0] is None:
         return []
     avail_key = (str(db_path), stamp, url)
-    with _DB_CACHE_LOCK:
-        cached = _AVAILABLE_CACHE.get(avail_key)
+    cached = _AVAILABLE_CACHE.get(avail_key)
     if cached is not None:
-        return [{'id': item['id'], 'reasoningLevels': list(item['reasoningLevels'])} for item in cached]
+        return cached
     try:
         profile = _saved_profile(db_path, _normalize_url(url)[0])
         if not profile:
-            with _DB_CACHE_LOCK:
-                if len(_AVAILABLE_CACHE) >= 32:
-                    _AVAILABLE_CACHE.clear()
-                _AVAILABLE_CACHE[avail_key] = ()
-            return []
+            return _AVAILABLE_CACHE.set(avail_key, [])
         fields, models = profile
         options = []
         seen = set()
@@ -157,13 +146,7 @@ def available_models(url, *, home=None):
         default_model = fields.get('model')
         if isinstance(default_model, str) and default_model and default_model not in seen:
             options.insert(0, {'id': default_model, 'reasoningLevels': []})
-        with _DB_CACHE_LOCK:
-            if len(_AVAILABLE_CACHE) >= 32:
-                _AVAILABLE_CACHE.clear()
-            _AVAILABLE_CACHE[avail_key] = tuple(
-                {'id': item['id'], 'reasoningLevels': tuple(item['reasoningLevels'])} for item in options
-            )
-        return options
+        return _AVAILABLE_CACHE.set(avail_key, options)
     except (OSError, ValueError, sqlite3.Error):
         return []
 

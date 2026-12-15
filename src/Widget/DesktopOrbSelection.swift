@@ -75,8 +75,8 @@ struct DesktopOrbCandidate: Equatable {
         let clock = updatedAt?.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)
             .locale(Locale(identifier: "en_GB")))
         let timestamp = isCached || isEstimated ? "缓存 " + (clock ?? "时间未知") : clock
-        return [pool.serviceName, name + pool.accountSuffix,
-                "5h \(percent(quota.fiveHour)) / 周 \(percent(quota.weekly))", timestamp,
+        let windows = quota.rings.map { "\($0.abbreviatedTitle ?? $0.title) \(percent($0.percent))" }.joined(separator: " / ")
+        return [pool.serviceName, name + pool.accountSuffix, windows.isEmpty ? "暂无额度数据" : windows, timestamp,
                 isEstimated ? "含估算" : nil]
             .compactMap { $0 }.joined(separator: " · ")
     }

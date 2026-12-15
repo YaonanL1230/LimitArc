@@ -553,6 +553,65 @@ let sample = """
 """
 menu.snapshot = try! JSONDecoder().decode(Snapshot.self, from: Data(sample.utf8))
 
+// Only measured, usable windows can justify a switch. The card itself still shows estimates.
+do {
+    let suite = UUID().uuidString
+    let preferences = UserDefaults(suiteName: suite)!
+    defer { preferences.removePersistentDomain(forName: suite) }
+    preferences.set(false, forKey: NotificationPreferences.enabledKey)
+    let advisor = MenuApp(preferences: preferences)
+    let now = Date().timeIntervalSince1970
+    var snapshot = menu.snapshot
+    snapshot.cards[0].quota = .init(windows: [.init(minutes: 300, remainingPercent: 4, resetsAt: now + 300)],
+                                    updatedAt: now, stale: false)
+    snapshot.cards[1].quota = .init(windows: [.init(minutes: 300, remainingPercent: 0, resetsAt: now - 1)],
+                                    updatedAt: now - 5, stale: false)
+    advisor.snapshot = snapshot
+    assert(advisor.desktopCard.snapshot.codexAccounts.last?.fiveHourPercent == 100)
+    assert(advisor.panelModel.data.codexRecommendation == nil)
+    advisor.snapshot.cards[1].quota = .init(windows: [.init(minutes: 300, remainingPercent: 80, resetsAt: now + 60)],
+                                             updatedAt: now, stale: true)
+    assert(advisor.panelModel.data.codexRecommendation == nil)
+    advisor.snapshot.cards[1].quota?.stale = false
+    assert(advisor.panelModel.data.codexRecommendation?.targetID == "b")
+    advisor.snapshot.cards[1].quota?.windows.append(.init(minutes: 43_200, remainingPercent: 0, resetsAt: now + 500))
+    assert(advisor.panelModel.data.codexRecommendation == nil)
+}
+
+// A single snapshot read is in flight. A forced refresh supersedes narrower queued reads.
+do {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("src")
+    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+    try """
+    import json, sys
+    from pathlib import Path
+    for line in sys.stdin:
+        req = json.loads(line)
+        with Path(__file__).with_name('calls').open('a') as output:
+            print(req['action'], *req['arguments'], file=output)
+        value = 10 if req['action'] == 'status' else 80
+        quota = dict(windows=[dict(minutes=300, remainingPercent=value)], updatedAt=value, stale=False, error='')
+        card = dict(name='a', email='a@example.invalid', state='enabled', quota=quota)
+        status = dict(currentName='a', cards=[card], target='', powerMessage='', launchAtLogin=False, currentMessage='ok')
+        print(json.dumps(dict(id=req['id'], code=0, output=json.dumps(status))), flush=True)
+    """.write(to: source.appendingPathComponent("menu_backend.py"), atomically: true, encoding: .utf8)
+    let app = MenuApp(preferences: testPreferences)
+    app.root = root.path
+    app.python = "/usr/bin/python3"
+    defer { app.backendDaemon.stop() }
+    app.refresh()
+    app.refreshQuota(currentOnly: true)
+    app.refreshQuota(force: true)
+    app.refresh()
+    assert(app.refreshing && !app.refreshingQuota)
+    waitForPopover { !app.refreshing && !app.refreshingQuota }
+    let calls = try String(contentsOf: source.appendingPathComponent("calls"), encoding: .utf8)
+    assert(calls == "status\nquota-refresh --force\n")
+    assert(app.snapshot.cards.first?.quota?.windows.first?.remainingPercent == 80)
+}
+
 // Config order wins over the snapshot, and later refreshes only update payloads.
 do {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1158,6 +1217,19 @@ for tile in PopoverTile.allCases {
 }
 menu.panelModel.select(.codex)
 let apiForm = menu.apiConnectionAlert()
+do {
+    func warning(_ replacing: Bool, _ status: APIConnectionPreview.TaskStatus) -> String? {
+        let preview = APIConnectionPreview(url: "https://example.invalid/v1", replacing: replacing,
+                                           revision: "fixture", taskStatus: status)
+        assert(preview.needsTaskConfirmation == (status == .active || status == .unknown))
+        return preview.warning
+    }
+    assert(warning(false, .idle) == nil)
+    assert(warning(true, .idle)?.contains("原密钥") == true)
+    assert(warning(false, .active)?.contains("正在执行任务") == true)
+    assert(warning(true, .active)?.contains("原密钥") == true)
+    assert(warning(false, .unknown)?.contains("无法确认") == true)
+}
 assert(apiForm.url.isEditable && apiForm.key.isEditable && apiForm.url.nextKeyView === apiForm.key)
 assert(apiForm.key.nextKeyView === apiForm.name && apiForm.name.isEditable)
 assert(apiForm.alert.buttons.first?.title == "保存并切换")
@@ -1760,8 +1832,13 @@ do {
         let bridge = menu.loginBridge
         bridge.pending.removeValue(forKey: bridge.nextID)!(code, output)
     }
+    func secondCardIsVisible() -> Bool {
+        guard fixture.host.popover.isShown, fixture.quickSwitch != nil, fixture.scrollView != nil else { return false }
+        return fixture.emailTarget(menu.snapshot.cards[1].email, x: 130,
+                                   fromTop: fixture.contentTop + codexAccountStep + 44) != nil
+    }
 
-    waitForPopover { fixture.quickSwitch != nil && (430...500).contains(fixture.view.bounds.height) }
+    waitForPopover { secondCardIsVisible() }
     fixture.clickQuickSwitch(accountEmail: menu.snapshot.cards[0].email)
     assert(menu.loginBridge.pending.isEmpty)
     fixture.clickQuickSwitch(fromTrailing: 22)
@@ -1780,7 +1857,7 @@ do {
     assert(menu.panelModel.data.connectionHint?.contains("重新打开") == true)
 
     if !fixture.host.popover.isShown { fixture.show() }
-    waitForPopover { fixture.quickSwitch != nil && (430...500).contains(fixture.view.bounds.height) }
+    waitForPopover { secondCardIsVisible() }
     fixture.click(x: 130, fromTop: fixture.contentTop + codexAccountStep + 44)
     assert(menu.panelModel.data.switchingConnection == "b" && menu.loginBridge.pending.count == 1)
     let dismissFailure = Timer(timeInterval: 0.05, repeats: false) { _ in
@@ -1790,7 +1867,7 @@ do {
     RunLoop.main.add(dismissFailure, forMode: .modalPanel)
     deliver(1, "测试切换失败详情")
     assert(menu.panelModel.data.connectionFeedback == "切换失败" && menu.panelModel.data.currentAPI?.name == emerald.name)
-    waitForPopover { fixture.host.popover.isShown && fixture.quickSwitch != nil && (430...500).contains(fixture.view.bounds.height) }
+    waitForPopover { secondCardIsVisible() }
     fixture.clickQuickSwitch(accountEmail: menu.snapshot.cards[1].email)
     assert(menu.panelModel.data.connectionFeedback == "正在切换…")
     deliver(0, """
@@ -1851,7 +1928,9 @@ do {
     defer { fixture.close() }
     waitForPopover {
         guard let scroll = fixture.scrollView, let height = scroll.documentView?.bounds.height else { return false }
-        return fixture.quickSwitch != nil && height > 220 && scroll.documentVisibleRect.height >= height - 1
+        return fixture.quickSwitch != nil && scroll.documentVisibleRect.height >= height - 1
+            && fixture.emailTarget(wake.snapshot.cards[1].email, x: nil,
+                                   fromTop: fixture.contentTop + codexAccountStep + 18) != nil
     }
     fixture.editAlias(after: "second", fromTop: fixture.contentTop + codexAccountStep + 18,
                       initialValue: "", newValue: "工作号")
@@ -2106,7 +2185,9 @@ do {
     fixture.sendKey("2")
     waitForPopover {
         guard let scroll = fixture.scrollView, let height = scroll.documentView?.bounds.height else { return false }
-        return fixture.quickSwitch != nil && height > 230 && scroll.documentVisibleRect.height >= height - 1
+        return fixture.quickSwitch != nil && scroll.documentVisibleRect.height >= height - 1
+            && fixture.emailTarget(emeraldMenu.snapshot.cards[1].email, x: nil,
+                                   fromTop: fixture.contentTop + codexAccountStep + 18) != nil
     }
     let codexEmeraldCenter = fixture.contentTop + fixture.scrollView!.documentView!.bounds.height - emeraldRowHeight / 2
     fixture.click(x: 139, fromTop: codexEmeraldCenter)
@@ -2304,6 +2385,8 @@ do {
            "One click dismisses the popover and shows the unified settings window")
     let accounts = management.accountManagerModel!
     defer { management.accountManagerWindow?.close() }
+    management.snapshot.targetTimes = ["09:00"]
+    assert(accounts.wakeTimes == ["09:00"] && accounts.codexWakePeriods.map(\.time) == ["09:00"])
     management.snapshot.canAddChatGPT = false
     assert(!accounts.canAddChatGPT && accounts.onAddChatGPT != nil,
            "At capacity the account manager still offers OAuth renewal")
@@ -2312,6 +2395,20 @@ do {
     assert(accounts.chatgptItems.first?.isCurrent == true && accounts.chatgptItems.first?.canRemove == false)
     assert(accounts.chatgptItems.last?.canRemove == true)
     assert(accounts.apiItems.count == 1)
+    management.snapshot.cards[3].plan = "Free"
+    management.snapshot.cards[3].quota = QuotaSnapshot(windows: [
+        QuotaWindow(minutes: 10080, remainingPercent: 64, resetsAt: nil),
+    ])
+    assert(accounts.chatgptItems.first?.plan == "Free" && accounts.chatgptItems.first?.quotaSummary == "每周 64%")
+    let weeklyOnly = DesktopCardSnapshot(popover: management.panelModel.data).codexAccounts.first { $0.id == "fourth" }
+    assert(weeklyOnly?.fiveHourPercent == nil && weeklyOnly?.weeklyPercent == 64)
+    management.snapshot.cards[3].quota = QuotaSnapshot(windows: [
+        QuotaWindow(minutes: 43_200, remainingPercent: 37, resetsAt: nil),
+    ])
+    let free = PopoverQuotaPair(codex: management.panelModel.data.subscription?.quota, now: Date())
+    assert(free.reportedPeriods == [.thirtyDay] && free.reportedSummary == "30 天 37%")
+    assert(accounts.chatgptItems.first?.quotaSummary == free.reportedSummary)
+    assert(management.panelModel.data.lowestQuota(for: .codex, now: Date()).percent == 37)
     accounts.selectedTab = .chatgpt
     let managerWindow = management.accountManagerWindow!
     try savePopoverPreview(managerWindow.contentView!, as: "Account-Manager-Order")
@@ -2323,6 +2420,7 @@ do {
     assert(accounts.accountIDs(in: .chatgpt) == ["slot-1", "fourth", "slot-2", "third"])
     assert(accounts.chatgptItems[1].isCurrent && management.snapshot.currentName == "fourth")
     assert(management.panelModel.data.codexCards.map(\.name) == ["slot-1", "other-workspace", "fourth", "slot-2", "third"])
+    assert(management.desktopCard.snapshot.codexAccounts.map(\.id) == management.panelModel.data.codexCards.map(\.name))
     assert(management.panelModel.data.quickSwitchChoices(for: .codex).first?.id == "quick-codex-slot-1")
 
     let extraRoute = APIConnection(name: "z-route", host: "another.example")

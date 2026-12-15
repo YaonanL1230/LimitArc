@@ -369,4 +369,126 @@ enum AppBrand {
         guard alert.runModal() == .alertFirstButtonReturn else { return nil }
         return input.stringValue
     }
+
+    static func formAccessoryView(width: CGFloat = 340, rows: [(label: String, field: NSView, height: CGFloat)]) -> NSView {
+        let labelHeight: CGFloat = 18
+        let fieldGap: CGFloat = 4
+        let rowGap: CGFloat = 10
+        let totalHeight = rows.reduce(CGFloat(0)) { $0 + labelHeight + fieldGap + $1.height }
+            + CGFloat(max(0, rows.count - 1)) * rowGap
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: totalHeight))
+        var y = totalHeight
+        for row in rows {
+            y -= labelHeight
+            let label = NSTextField(labelWithString: row.label)
+            label.frame = NSRect(x: 0, y: y, width: width, height: labelHeight)
+            y -= fieldGap + row.height
+            row.field.frame = NSRect(x: 0, y: y, width: width, height: row.height)
+            container.addSubview(label)
+            container.addSubview(row.field)
+            y -= rowGap
+        }
+        return container
+    }
+}
+
+enum WakeModelMenuContent {
+    @ViewBuilder
+    static func codexModelItems(recommended: String?, options: [WakeModelOption], select: @escaping (String?) -> Void) -> some View {
+        Button(recommended.map { "自动最轻（推荐 · \($0)）" } ?? "自动最轻（推荐）") { select(nil) }
+        if !options.isEmpty {
+            Divider()
+            ForEach(options) { option in Button(option.label) { select(option.slug) } }
+        }
+    }
+
+    @ViewBuilder
+    static func codexEffortItems(efforts: [String], select: @escaping (String?) -> Void) -> some View {
+        Button("最低（推荐 · \(efforts.first ?? "low")）") { select(nil) }
+        Divider()
+        ForEach(efforts, id: \.self) { effort in Button(effort) { select(effort) } }
+    }
+
+    @ViewBuilder
+    static func antigravityPoolItems(recommended: String, options: [AntigravityWakeModelOption],
+                                     select: @escaping (String?) -> Void, refresh: @escaping () -> Void) -> some View {
+        Button("自动最轻（推荐 · \(recommended)）") { select(nil) }
+        Divider()
+        if options.isEmpty {
+            Button("立即拉取模型列表…", action: refresh)
+        } else {
+            ForEach(options) { option in Button(option.slug) { select(option.slug) } }
+        }
+    }
+}
+
+extension APIHealthSnapshot.Phase {
+    var panelTint: NSColor {
+        switch self {
+        case .verified: return PopoverStatusColor.healthy
+        case .detecting: return PopoverStatusColor.caution
+        case .failed: return PopoverStatusColor.critical
+        case .unverified: return .secondaryLabelColor
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .verified: return "正常"
+        case .failed: return "失败"
+        case .detecting: return "检测中"
+        case .unverified: return "未验证"
+        }
+    }
+}
+
+struct APIHealthDetails: View {
+    let title: String
+    let snapshot: APIHealthSnapshot
+    let recheck: () -> Void
+
+    var latestRequest: APIResponseObservation.Event? { snapshot.observation?.latest }
+    var lastResultDate: Date? { latestRequest.map { Date(timeIntervalSince1970: $0.observedAt) } }
+
+    static func relativeTime(since date: Date, now: Date) -> String {
+        let minutes = Int(max(0, now.timeIntervalSince(date)) / 60)
+        switch minutes {
+        case 0: return "刚刚"
+        case 1..<60: return "\(minutes) 分钟前"
+        case 60..<1440: return "\(minutes / 60) 小时前"
+        default: return "\(minutes / 1440) 天前"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(title).font(.headline).lineLimit(2)
+                Spacer(minLength: 0)
+                Button(action: recheck) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .disabled(!snapshot.canCheck)
+                .help("刷新记录")
+                .accessibilityLabel("刷新记录")
+            }
+            HStack(spacing: 6) {
+                Circle().fill(Color(nsColor: snapshot.phase.panelTint)).frame(width: 7, height: 7).accessibilityHidden(true)
+                Text(snapshot.phase.label).font(.callout)
+            }
+            if let request = latestRequest, let date = lastResultDate {
+                TimelineView(.periodic(from: date, by: 60)) { context in
+                    Text("最近请求 · \(request.resultLabel) · \(Self.relativeTime(since: date, now: context.date))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
 }

@@ -10,6 +10,7 @@ import signal
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
@@ -92,6 +93,142 @@ def sqlite_stamp(path):
     """Return a combined metadata stamp covering both a SQLite DB and its WAL file."""
     path_str = os.fspath(path)
     return (file_stamp(path_str), file_stamp(path_str + '-wal'))
+
+
+class BoundedCache:
+    """Thread-safe bounded dict cache with optional value cloning and TTL helpers."""
+
+    def __init__(self, max_size=16, copy_fn=None):
+        self._lock = threading.Lock()
+        self._data = {}
+        self._max_size = max_size
+        self._copy = copy_fn
+
+    def _clone(self, value):
+        return self._copy(value) if self._copy is not None else value
+
+    def get(self, key, default=None):
+        with self._lock:
+            if key not in self._data:
+                return default
+            return self._clone(self._data[key])
+
+    def set(self, key, value):
+        with self._lock:
+            if len(self._data) >= self._max_size:
+                self._data.clear()
+            self._data[key] = self._clone(value)
+        return value
+
+    def get_ttl(self, key, now_mono=None):
+        now_mono = time.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            entry = self._data.get(key)
+            if entry is None or now_mono >= entry[0]:
+                return None
+            return self._clone(entry[1])
+
+    def set_ttl(self, key, value, ttl, now_mono=None):
+        expires = (time.monotonic() if now_mono is None else now_mono) + ttl
+        with self._lock:
+            if len(self._data) >= self._max_size:
+                self._data.clear()
+            self._data[key] = (expires, self._clone(value))
+        return value
+
+    def clear(self):
+        with self._lock:
+            self._data.clear()
+
+
+@contextlib.contextmanager
+def open_sqlite_ro(path, *, timeout=1.0, row_factory=None):
+    """Open an existing SQLite database in read-only URI mode and close it on exit."""
+    conn = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=timeout)
+    if row_factory is not None:
+        conn.row_factory = row_factory
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def has_table(db, name):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def default_codex_home():
+    return Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser()
+
+
+def http_outcome(status, *, include_success=True):
+    if include_success and 200 <= status < 300:
+        return 'responded'
+    if status in (401, 403, 407):
+        return 'access'
+    if status == 429:
+        return 'limited'
+    if status == 400:
+        return 'incompatible'
+    if status == 408:
+        return 'timeout'
+    if status == 504:
+        return 'gatewayTimeout'
+    if 500 <= status <= 599:
+        return 'upstreamError'
+    return 'requestError'
+
+
+def sleep_jitter(bounds, deadline, reserve, *, uniform_fn, sleep_fn, monotonic_fn):
+    low, high = bounds
+    remaining = deadline - monotonic_fn() - reserve
+    if remaining <= 0 or high <= 0:
+        return 0.0
+    delay = min(uniform_fn(low, high), remaining)
+    if delay > 0:
+        sleep_fn(delay)
+    return max(0.0, delay)
+
+
+def wake_slot_title(time_str, suffix=''):
+    if not time_str:
+        return None
+    label = ' 早间唤醒' if time_str < '10:00' else ' 午间唤醒' if time_str < '15:00' else ' 定时唤醒'
+    return time_str + label + suffix
+
+
+def occurrence_kind_label(occurrence):
+    return '手动' if occurrence.startswith('manual-') else '重试' if occurrence.startswith('retry-') else '定时'
+
+
+def aggregate_today_status(periods, day_targets, disabled_times, evaluate_period, header_note,
+                           *, exists_fn, active_filter=None):
+    results = []
+    for time_str, target_dt in zip(periods, day_targets):
+        if not exists_fn(target_dt):
+            res = {'state': 'skipped', 'text': '已跳过', 'details': f'{time_str} · 当地时钟跳过此时段', 'activeSlot': False}
+        elif time_str in disabled_times:
+            res = {'state': 'skipped', 'text': '已跳过', 'details': f'{time_str} · 时段已停用', 'activeSlot': False}
+        else:
+            res = evaluate_period(time_str)
+        results.append({**res, 'time': time_str})
+
+    active = active_filter(results) if active_filter is not None else [r for r in results if r.get('activeSlot', True)]
+    done = sum(r['state'] == 'succeeded' for r in active)
+    if not active:
+        state = 'disabled'
+    else:
+        state = next((s for s in ('failed', 'unknown', 'running') if any(r['state'] == s for r in active)),
+                     'succeeded' if done == len(active) else 'partial' if done else 'pending')
+    public_periods = [{k: v for k, v in r.items() if k != 'activeSlot'} for r in results]
+    return {
+        'state': state,
+        'text': f'今日完成 {done}/{len(active)}',
+        'completed': done,
+        'total': len(active),
+        'details': header_note + '\n' + '\n\n'.join(r['details'] for r in public_periods),
+        'periods': public_periods,
+    }
 
 
 def atomic_write(path, data):
@@ -189,6 +326,16 @@ class Ledger:
     def finish(self, account, occurrence, status, code, attempts):
         self.db.execute('UPDATE runs SET status=?,finished=?,exit_code=?,attempts=? WHERE account=? AND occurrence=?',
                         (status, stamp(), code, attempts, account, occurrence))
+        self.db.commit()
+
+    def record_retry(self, table, account, occurrence, parent_occurrence, source_occurrence):
+        self.db.execute(f'''CREATE TABLE IF NOT EXISTS {table}(
+            account TEXT, occurrence TEXT, parent_occurrence TEXT, source_occurrence TEXT,
+            PRIMARY KEY(account, occurrence))''')
+        self.db.execute(
+            f'INSERT OR IGNORE INTO {table} VALUES(?,?,?,?)',
+            (account, occurrence, parent_occurrence, source_occurrence),
+        )
         self.db.commit()
 
     def close(self):
